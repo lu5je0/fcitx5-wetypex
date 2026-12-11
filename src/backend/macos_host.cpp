@@ -56,6 +56,7 @@ static std::vector<std::pair<uintptr_t, uintptr_t>> mapped_image_ranges;
 static uintptr_t tls_data = 0, tls_size = 0, tls_total = 0;
 static uintptr_t stack_guard = 0xa35197bd82e436c1ULL;
 static bool service_mode = false;
+static bool candidate_reset_available = false;
 struct FlurryLocalCredentials {
   const char *ca_cert, *client_key, *client_cert;
   const char *server_key, *server_cert, *server_name;
@@ -2618,6 +2619,68 @@ static void engine_log(int level, const char *s) {
     fprintf(stderr, "IME[%d] %s\n", level, s ? s : "(null)");
 }
 #include "business_services.hpp"
+
+// macOS 2.2.3.657 uses the last byte of UserDictsModifierOpt to request a
+// candidate refresh. Value 2 also skips adding to the block list. Carry it
+// through the session's queue so the engine still owns removal and refresh.
+extern "C" const unsigned char candidate_reset_guard[], candidate_reset_end[];
+asm(".pushsection .rodata\n"
+    ".hidden candidate_reset_guard, candidate_reset_end\n"
+    "candidate_reset_guard:\n"
+    "movq 8(%rbp), %rax\n"
+    "movabsq $0x100dc287a, %rcx\n" // SetOption's first RemoveHelper return
+    "cmpq %rcx, %rax\n"
+    "je 1f\n"
+    "addq $0x10b, %rcx\n" // SetOption's second call, for simplified text
+    "cmpq %rcx, %rax\n"
+    "jne 2f\n"
+    "1: movq 0(%rbp), %rax\n"
+    "cmpb $2, -0x19f(%rax)\n" // refresh byte in SetOption's stack frame
+    "je 3f\n"
+    "2: movabsq $0x100dc30e8, %rax\n" // add to block list
+    "jmp *%rax\n"
+    "3: movabsq $0x100dc3129, %rax\n" // RemoveHelper's epilogue
+    "jmp *%rax\n"
+    "candidate_reset_end:\n"
+    ".popsection\n");
+
+static bool install_candidate_reset() {
+  // Replace the optional native log block after RemoveHelper clears the
+  // learned entries. Check both call sites and the log branch before writing
+  // to the private mapping. Other runtime builds keep the original API.
+  constexpr uintptr_t firstCall = 0x100dc2875, secondCall = 0x100dc2980;
+  constexpr uintptr_t patch = 0x100dc2f33, addToBlockList = 0x100dc30e8;
+  constexpr std::array<unsigned char, 5> first{0xe8, 0x26, 0x05, 0x00, 0x00};
+  constexpr std::array<unsigned char, 5> second{0xe8, 0x1b, 0x04, 0x00, 0x00};
+  constexpr std::array<unsigned char, 14> log{
+      0xe8, 0x58, 0xa4, 0x1f, 0x00, 0x83, 0xf8,
+      0xff, 0x0f, 0x8c, 0xa7, 0x01, 0x00, 0x00};
+  const auto size = reinterpret_cast<uintptr_t>(candidate_reset_end) -
+                    reinterpret_cast<uintptr_t>(candidate_reset_guard);
+  const auto pageSize = size_t(getpagesize());
+  auto *site = reinterpret_cast<unsigned char *>(patch);
+  if (size > addToBlockList - patch || size > pageSize - patch % pageSize ||
+      std::none_of(mapped_image_ranges.begin(), mapped_image_ranges.end(),
+                   [](const auto &r) {
+                     return r.first <= firstCall && r.second >= 0x100dc313b;
+                   }) ||
+      memcmp(reinterpret_cast<const void *>(firstCall), first.data(),
+             first.size()) ||
+      memcmp(reinterpret_cast<const void *>(secondCall), second.data(),
+             second.size()) ||
+      memcmp(site, log.data(), log.size()))
+    return false;
+  auto *page = reinterpret_cast<void *>(patch - patch % pageSize);
+  if (mprotect(page, pageSize, PROT_READ | PROT_WRITE))
+    return false;
+  memcpy(site, candidate_reset_guard, size);
+  if (mprotect(page, pageSize, PROT_READ | PROT_EXEC)) {
+    perror("restore candidate reset code protection");
+    _exit(92);
+  }
+  return true;
+}
+
 #include "service.hpp"
 struct LlmResultItem {
   const unsigned char *data;
@@ -2969,6 +3032,8 @@ int main(int argc, char **argv) {
     return 2;
   if (!loadModule(dir))
     return 2;
+  if (mode == "serve")
+    candidate_reset_available = install_candidate_reset();
   tls_total -= tls_data;
   std::map<std::string, void *> cache;
   unsigned unresolved = 0;

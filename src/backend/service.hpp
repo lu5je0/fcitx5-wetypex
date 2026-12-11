@@ -247,19 +247,21 @@ static bool service_candidate(ServiceSession &s, unsigned rank,
   candidate = (*candidates)[rank];
   return true;
 }
-static bool service_forget(ServiceSession &s, unsigned rank, int64_t expected) {
+static bool service_forget(ServiceSession &s, unsigned rank, int64_t expected,
+                           bool block) {
   ServiceCandidate c;
   // Only act on a candidate actually displayed by this client. A cloud
   // update must never turn a delete shortcut into deletion of another word.
-  if (expected < 0 || s.vMode || !service_candidate(s, rank, expected, c))
+  if ((!block && !candidate_reset_available) || expected < 0 || s.vMode ||
+      !service_candidate(s, rank, expected, c) || c.id.empty())
     return false;
-  // macOS 2.2.3.657 Engine.removeUserDictCandidate: session, UTF-8 text,
-  // byte length, candidate ID, ID length, true. The original core owns the
-  // persistent user block list and refreshes the current candidates.
+  // The final byte is the native refresh flag. The checked compatibility
+  // guard also uses value 2 to skip adding to the block list.
   using Fn = bool (*)(uint64_t, const char *, uint32_t, const void *, uint32_t,
-                      bool);
+                      uint8_t);
   const bool accepted = ((Fn)syms.at("_wxime_add_word_to_user_block_list"))(
-      s.engine, c.text.data(), c.text.size(), c.id.data(), c.id.size(), true);
+      s.engine, c.text.data(), c.text.size(), c.id.data(), c.id.size(),
+      block ? 1 : 2);
   if (accepted) {
     std::lock_guard<std::mutex> lock(s.mutex);
     s.published.clear();
@@ -488,7 +490,8 @@ static void service_loop() {
         if (s.candidates.empty())
           op = "raw";
       }
-      if (op != "poll" && op != "open" && op != "select" && op != "forget") {
+      if (op != "poll" && op != "open" && op != "select" && op != "forget" &&
+          op != "reset_candidate") {
         std::lock_guard<std::mutex> lock(s.mutex);
         s.published.clear();
       }
@@ -615,11 +618,12 @@ static void service_loop() {
               "_wxime_reset_internal_cursor"))(
               s.engine, uint32_t(s.preedit.size() - s.cursor));
         }
-      } else if (op == "forget") {
+      } else if (op == "forget" || op == "reset_candidate") {
         auto expected = wire::number(request.get(), "revision", -1);
-        if (!service_forget(s, wire::number(request.get(), "index"), expected))
+        if (!service_forget(s, wire::number(request.get(), "index"), expected,
+                            op == "forget"))
           wire::put(response.get(), "error",
-                    std::string("candidate cannot be forgotten"));
+                    std::string("cannot change user data for this candidate"));
       } else if (op == "select") {
         auto expected = wire::number(request.get(), "revision", -1);
         if (!service_select(s, wire::number(request.get(), "index"), expected))

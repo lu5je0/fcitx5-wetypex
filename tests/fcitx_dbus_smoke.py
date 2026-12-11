@@ -335,15 +335,13 @@ def worker():
             assert commits[-1] == "😂", commits
             # Forget the highlighted candidate, including on a later page.
             # Deletion must not commit text or redraw the unchanged preedit.
-            for forget_key in (0xffff, 0xff08):
-                assert not press(forget_key, 4), "idle forget shortcut was consumed"
+            assert not press(0xffff, 4), "idle Ctrl+Delete was consumed"
             for char in "nihao":
                 assert press(ord(char))
             wait_for(lambda: updates[-1] and updates[-1][0][1] == "你好",
                      "forget test candidates never arrived")
             original_first = updates[-1][0][1]
-            for forget_key, later_page in ((0xffff, False), (0xffff, True),
-                                         (0xff08, False), (0xff08, True)):
+            for later_page in (False, True):
                 if later_page:
                     ic.NextPage()
                     pump(.2)
@@ -354,7 +352,7 @@ def worker():
                 for _ in range(target_index):
                     assert press(0xff54)  # Down highlights the target word.
                 preedit_count = len(client_preedits)
-                assert press(forget_key, 4), "forget shortcut was not consumed"
+                assert press(0xffff, 4), "Ctrl+Delete was not consumed"
                 wait_for(lambda: updates[-1] and
                          updates[-1][0][1] == original_first and
                          all(text != target for _, text in updates[-1]),
@@ -375,6 +373,17 @@ def worker():
                     ic.PrevPage()
                     pump(.2)
             assert press(0xff1b)  # Escape
+            assert not press(0xff08, 4), "idle Ctrl+Backspace was consumed"
+            for char in "nihao":
+                assert press(ord(char))
+            wait_for(lambda: updates[-1] and updates[-1][0][1] == "你好",
+                     "built-in candidate never arrived")
+            commit_count = len(commits)
+            assert press(0xff08, 4), "Ctrl+Backspace was not consumed"
+            pump(.2)
+            assert updates[-1][0][1] == "你好", "Ctrl+Backspace blocked a built-in word"
+            assert len(commits) == commit_count, "Ctrl+Backspace committed the candidate"
+            assert press(0xff1b)
             # Bare Shift commits the original spelling, then switches to
             # English. Automatic syllable separators are not committed.
             for spelling, shift in (("nihao", 0xffe1), ("xi'an", 0xffe2)):
@@ -569,7 +578,7 @@ def worker():
             print("PASS:", "Kimpanel (including 中/英 status and click)" if kimpanel else "client UI",
                   "— Ctrl+b passthrough, six spaced labels, paging, Chinese commit,",
                   "preedit anchor, raw cursor editing, single preedit update per edit,",
-                  "Unicode emoji, Ctrl+Delete/Ctrl+Backspace candidate forgetting, Shift raw commit,",
+                  "Unicode emoji, Ctrl+Delete blocking, Ctrl+Backspace reset, Shift raw commit,",
                   "shared language, reactivation," if shared_language else
                   "per-application language, reactivation,",
                   "paging and selecting beyond rank 50")

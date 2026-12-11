@@ -1,4 +1,4 @@
-"""Verify native candidate forgetting in a disposable word store, including restart.
+"""Verify native candidate blocking and learning reset in disposable stores.
 
 Run with python3 tests/backend_forget_smoke.py --package ./result.
 """
@@ -68,11 +68,7 @@ class Backend:
             self.log.close()
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--package", type=Path, required=True)
-    args = parser.parse_args()
-    package = args.package.resolve()
+def check_block_list(package):
     with tempfile.TemporaryDirectory(prefix="wetypex-forget-check-") as directory:
         root = Path(directory)
         config = root / "config/fcitx5"
@@ -119,6 +115,69 @@ def main():
             assert remaining in result["candidates"], result
             assert learned_word not in backend.type("tuzihuanggua")["candidates"]
     print("PASS: native forgetting, learned words, stale snapshot rejection, no commit, restart persistence")
+
+
+def check_learning_reset(package):
+    def choose(backend, result, word):
+        return backend.request("select", index=result["candidates"].index(word),
+                               revision=result["revision"])
+
+    def reset(backend, result, word):
+        return backend.request("reset_candidate", index=result["candidates"].index(word),
+                               revision=result["revision"])
+
+    with tempfile.TemporaryDirectory(prefix="wetypex-reset-check-") as directory:
+        root = Path(directory)
+        config = root / "config/fcitx5"
+        config.mkdir(parents=True)
+        (config / "wetypex.json").write_text('{"standalone":true}')
+        built_in = "拟好"
+        custom = "拟好学生"
+        with Backend(package, root) as backend:
+            initial_rank = backend.type("nihao")["candidates"].index(built_in)
+            assert initial_rank > 0
+            assert custom not in backend.type("nihaoxuesheng")["candidates"]
+            for _ in range(9):
+                assert choose(backend, backend.type("nihao"), built_in)["commits"] == [built_in]
+            for _ in range(6):
+                partial = choose(backend, backend.type("nihaoxuesheng"), built_in)
+                assert not partial["commits"], partial
+                assert choose(backend, partial, "学生")["commits"] == [custom]
+
+        with Backend(package, root) as backend:
+            trained = backend.type("nihao")
+            assert trained["candidates"][0] == built_in, trained
+            invalid = backend.request("reset_candidate", index=0,
+                                      revision=trained["revision"] + 1)
+            assert invalid.get("error") and invalid["candidates"][0] == built_in, invalid
+            restored = reset(backend, trained, built_in)
+            assert not restored.get("error") and not restored["commits"], restored
+            assert restored["preedit"] == "nihao", restored
+            assert restored["candidates"].index(built_in) == initial_rank, restored
+
+            learned = backend.type("nihaoxuesheng")
+            removed = reset(backend, learned, custom)
+            assert not removed.get("error") and not removed["commits"], removed
+            assert removed["preedit"] == "nihaoxuesheng", removed
+            assert custom not in removed["candidates"], removed
+
+        with Backend(package, root) as backend:
+            assert backend.type("nihao")["candidates"].index(built_in) == initial_rank
+            assert custom not in backend.type("nihaoxuesheng")["candidates"]
+            for _ in range(6):
+                partial = choose(backend, backend.type("nihaoxuesheng"), built_in)
+                assert choose(backend, partial, "学生")["commits"] == [custom]
+            assert custom in backend.type("nihaoxuesheng")["candidates"]
+    print("PASS: built-in rank reset, custom word removal and relearning, restart persistence")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--package", type=Path, required=True)
+    args = parser.parse_args()
+    package = args.package.resolve()
+    check_block_list(package)
+    check_learning_reset(package)
 
 
 if __name__ == "__main__":

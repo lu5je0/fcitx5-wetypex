@@ -254,7 +254,7 @@ public:
       : CandidateWord(Text(text)), engine_(e), index_(index),
         revision_(revision) {}
   void select(InputContext *ic) const override;
-  bool forget(InputContext *ic) const;
+  bool forget(InputContext *ic, bool block) const;
 };
 class WeType : public InputMethodEngineV2 {
   Instance *instance_;
@@ -1313,7 +1313,8 @@ class WeType : public InputMethodEngineV2 {
     wire::put(json.get(), "seq", int64_t(++s->seq));
     if (std::string_view(op) == "key" || std::string_view(op) == "backspace" ||
         std::string_view(op) == "delete" || std::string_view(op) == "move" ||
-        std::string_view(op) == "forget")
+        std::string_view(op) == "forget" ||
+        std::string_view(op) == "reset_candidate")
       s->inputSeq = s->seq;
     wire::put(json.get(), "epoch", int64_t(s->epoch));
     wire::put(json.get(), "op", std::string(op));
@@ -1743,13 +1744,13 @@ public:
     }
     return false;
   }
-  bool forget(InputContext *ic, unsigned index, uint64_t revision) {
+  bool forget(InputContext *ic, unsigned index, uint64_t revision, bool block) {
     auto *s = state(ic);
     if (s->selectionPending || !s->active || !ic->hasFocus() ||
         s->preedit.empty() || s->vMode ||
         ic->capabilityFlags().test(CapabilityFlag::Password))
       return false;
-    return send(ic, "forget", "", index, revision);
+    return send(ic, block ? "forget" : "reset_candidate", "", index, revision);
   }
   void keyEvent(const InputMethodEntry &, KeyEvent &e) override {
     auto key = e.key();
@@ -1916,15 +1917,15 @@ public:
       return;
     }
     const bool english = isEnglish(*ic);
+    const bool blockCandidate = key.check(FcitxKey_Delete, KeyState::Ctrl);
     if (!english && !s->preedit.empty() && !s->vMode &&
-        (key.check(FcitxKey_Delete, KeyState::Ctrl) ||
-         key.check(FcitxKey_BackSpace, KeyState::Ctrl))) {
+        (blockCandidate || key.check(FcitxKey_BackSpace, KeyState::Ctrl))) {
       auto candidates = ic->inputPanel().candidateList();
       auto *list = dynamic_cast<CommonCandidateList *>(candidates.get());
       if (list && list->size()) {
         const auto *word = dynamic_cast<const Word *>(
             &list->candidate(std::max(list->cursorIndex(), 0)));
-        if (word && word->forget(ic))
+        if (word && word->forget(ic, blockCandidate))
           e.filterAndAccept();
       }
       return;
@@ -2280,8 +2281,8 @@ public:
 void Word::select(InputContext *ic) const {
   engine_->select(ic, index_, revision_);
 }
-bool Word::forget(InputContext *ic) const {
-  return engine_->forget(ic, index_, revision_);
+bool Word::forget(InputContext *ic, bool block) const {
+  return engine_->forget(ic, index_, revision_, block);
 }
 class Factory : public AddonFactory {
   AddonInstance *create(AddonManager *m) override {
