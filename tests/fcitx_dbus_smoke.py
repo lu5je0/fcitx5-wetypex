@@ -83,15 +83,16 @@ def exercise(fcitx, shared, package):
                 controller.SetCurrentIM("wetypex")
                 assert controller.CurrentInputMethod() == "wetypex"
 
+            def key_event(sym, states=0, release=False):
+                mask = states | (1 if release and sym == 0xffe1 else 0)
+                return bool(current.ProcessKeyEvent(
+                    dbus.UInt32(sym), dbus.UInt32(0), dbus.UInt32(mask),
+                    dbus.Boolean(release),
+                    dbus.UInt32(int(time.monotonic() * 1000) & 0xffffffff)))
+
             def press(sym, states=0):
-                def key(release):
-                    mask = states | (1 if release and sym == 0xffe1 else 0)
-                    return bool(current.ProcessKeyEvent(
-                        dbus.UInt32(sym), dbus.UInt32(0), dbus.UInt32(mask),
-                        dbus.Boolean(release),
-                        dbus.UInt32(int(time.monotonic() * 1000) & 0xffffffff)))
-                consumed = key(False)
-                key(True)
+                consumed = key_event(sym, states)
+                key_event(sym, states, release=True)
                 return consumed
 
             first = open_context("wetypex-test-first")
@@ -146,6 +147,72 @@ def exercise(fcitx, shared, package):
             assert not language.IsAsciiMode(), "switching input methods forgot the app"
             print("PASS: default English, app" + ("-shared" if shared else "-specific")
                   + " language, D-Bus, Shift, and Ctrl+Backspace")
+
+            assert not press(ord("b"), 4), "Ctrl+B was swallowed"
+            assert not key_event(ord("x")), "tmux's command landed in the IME"
+            assert not key_event(ord("x")), "repeated tmux command landed in the IME"
+            assert not key_event(ord("x"), release=True), "command release was swallowed"
+            assert press(ord("x")), "typing did not resume after the tmux command"
+            first.Reset()
+            assert not press(ord("c"), 4)
+            assert press(ord("x")), "another Ctrl shortcut armed the tmux prefix"
+            first.Reset()
+            assert not press(ord("b"), 4)
+            first.Reset()
+            assert press(ord("x")), "reset kept the tmux prefix"
+            first.Reset()
+            assert not press(ord("b"), 4)
+            focus(second)
+            focus(first)
+            assert press(ord("x")), "focus loss kept the tmux prefix"
+            first.Reset()
+
+            for key in "nihao":
+                assert press(ord(key))
+            count = len(commits)
+            press(0xffe1)
+            wait_for(lambda: len(commits) > count, "Shift committed the raw spelling")
+            assert commits[-1] == "nihao"
+            press(0xffe1)
+            assert not language.IsAsciiMode()
+            print("PASS: Ctrl+B sequence passthrough, ordinary shortcuts, Shift raw commit")
+
+            for spelling, target in (("yi", "羿"), ("yixuan", "翊"), ("ji", "齑")):
+                first.Reset()
+                wait_for(lambda: not pages[-1], "cleared candidates")
+                preedit_start = len(preedits)
+                for key in spelling:
+                    assert press(ord(key))
+                wait_for(lambda: pages and pages[-1] and
+                         preedits[-1].replace("'", "") == spelling,
+                         f"initial candidates for {spelling}")
+                visited = set()
+                while True:
+                    page = tuple(pages[-1])
+                    choice = next((i for i, text in enumerate(page, 1)
+                                   if text in (target, f"{i}{target}")), None)
+                    if choice is not None:
+                        break
+                    assert page and page not in visited, (spelling, target, page)
+                    visited.add(page)
+                    assert press(0xff56)
+                    wait_for(lambda: tuple(pages[-1]) != page,
+                             f"next candidate page for {spelling} after {len(visited)} pages")
+                assert len(visited) * 5 + choice > 50, (spelling, target, visited)
+                updates = preedits[preedit_start:]
+                assert all(a != b for a, b in zip(updates, updates[1:])), (
+                    "candidate batches republished unchanged preedit", spelling, updates)
+                count = len(commits)
+                assert press(ord(str(choice)))
+                suffix = ""
+                if spelling == "yixuan":
+                    suffix = "xuan"
+                    wait_for(lambda: preedits[-1] == target + suffix, "late partial selection")
+                    assert len(commits) == count
+                    assert press(0xff0d)
+                wait_for(lambda: len(commits) > count, "late selection committed")
+                assert commits[-1] == target + suffix, commits
+            print("PASS: single-row paging and selecting 羿, 翊, 齑 beyond rank 50")
         except Exception:
             log.seek(0)
             print(log.read()[-4000:], file=sys.stderr)
@@ -178,7 +245,7 @@ def main():
         )
         (config / "wetypex.json").write_text(json.dumps({
             "standalone": True, "auto_update": False, "default_language": "english",
-            "remember_language_per_app": not args.shared,
+            "remember_language_per_app": not args.shared, "page_size": 5,
         }))
         env = {key: value for key, value in os.environ.items()
                if not key.startswith(("WETYPE_", "DBUS_")) and key not in (
@@ -186,7 +253,8 @@ def main():
         env.update(HOME=str(root), XDG_CONFIG_HOME=str(root / "config"),
                    XDG_DATA_HOME=str(root / "data"), XDG_CACHE_HOME=str(root / "cache"),
                    WETYPE_RUNTIME_DIR=str(args.runtime.resolve()),
-                   FCITX_ADDON_DIRS=str(package / "lib/fcitx5"),
+                   FCITX_ADDON_DIRS=os.pathsep.join(filter(None, (
+                       str(package / "lib/fcitx5"), env.get("FCITX_ADDON_DIRS")))),
                    XDG_DATA_DIRS=f"{package}/share:{os.environ.get('XDG_DATA_DIRS', '/usr/share')}")
         subprocess.run(["dbus-run-session", "--", sys.executable,
                         str(Path(__file__).resolve()), *sys.argv[1:], "--worker"],

@@ -399,6 +399,8 @@ struct State : InputContextProperty {
   bool clientRequireChange = false;
   bool clientResetPending = false;
   bool selectionPending = false;
+  bool tmuxPrefixPending = false;
+  KeySym tmuxForwardedKey = FcitxKey_None;
   std::vector<DeferredKey> deferredKeys;
   VMenu vMenu = VMenu::None;
   uint64_t vMenuGeneration = 0;
@@ -3291,7 +3293,25 @@ class WeType : public InputMethodEngineV2 {
     }
     return false;
   }
-  void panel(InputContext *ic, State *s) {
+  static bool samePreedit(const Text &before, const Text &after) {
+    if (before.cursor() != after.cursor() || before.size() != after.size())
+      return false;
+    for (size_t i = 0; i < before.size(); ++i)
+      if (before.stringAt(i) != after.stringAt(i) ||
+          before.formatAt(i) != after.formatAt(i))
+        return false;
+    return true;
+  }
+
+  static void publishClientPreedit(InputContext *ic, Text text, bool force) {
+    auto &inputPanel = ic->inputPanel();
+    if (!force && samePreedit(inputPanel.clientPreedit(), text))
+      return;
+    inputPanel.setClientPreedit(std::move(text));
+    ic->updatePreedit();
+  }
+
+  void panel(InputContext *ic, State *s, bool forcePreedit = true) {
     // The insertion must reach the client before its preedit is replaced.
     flushTextBatch(ic);
     const bool inlinePreedit = !s->numericPreview.empty() || inlinePreeditEnabled(ic);
@@ -3326,8 +3346,7 @@ class WeType : public InputMethodEngineV2 {
         Text text(spelling);
         text.setCursor(std::min(spelling.size(),
                                 nativeSpelling ? s->displayCursor : s->cursor));
-        ic->inputPanel().setClientPreedit(text);
-        ic->updatePreedit();
+        publishClientPreedit(ic, std::move(text), forcePreedit);
       }
       return;
     }
@@ -3384,7 +3403,6 @@ class WeType : public InputMethodEngineV2 {
               ? std::min(s->displayCursor, displayed.size())
               : displayCursorForRaw(s->preedit, displayed, s->cursor));
     }
-    ic->inputPanel().setClientPreedit(inlinePreedit ? text : Text());
     // Clients without inline preedit (including some terminal setups) need
     // to see the composition in the input panel unless voice panel output is
     // explicitly suppressed for an external indicator/HUD.
@@ -3405,7 +3423,7 @@ class WeType : public InputMethodEngineV2 {
     ic->inputPanel().setAuxDown(status);
     if (s->preedit.empty() && !englishPreedit && !s->vMode)
       ic->inputPanel().setCandidateList(nullptr);
-    ic->updatePreedit();
+    publishClientPreedit(ic, inlinePreedit ? std::move(text) : Text(), forcePreedit);
     ic->updateUserInterface(UserInterfaceComponent::InputPanel);
   }
   bool pollRuntimeUpdate(uint64_t time) {
@@ -3625,6 +3643,8 @@ class WeType : public InputMethodEngineV2 {
         s->appliedUpdate = 0;
         s->initialPanelDeadline = 0;
         s->selectionPending = false;
+        s->tmuxPrefixPending = false;
+        s->tmuxForwardedKey = FcitxKey_None;
         s->deferredKeys.clear();
         s->modifierCandidate = Key();
         s->preedit.clear();
@@ -3782,8 +3802,7 @@ class WeType : public InputMethodEngineV2 {
     wire::put(json.get(), "epoch", int64_t(s->epoch));
     wire::put(json.get(), "op", std::string(op));
     wire::put(json.get(), "candidate_updates", true);
-    if (canExpandCandidates(ic, s))
-      wire::put(json.get(), "extended_candidates", true);
+    wire::put(json.get(), "extended_candidates", true);
     wire::put(json.get(), "key", key);
     wire::put(json.get(), "index", int64_t(index));
     wire::put(json.get(), "revision", revision);
@@ -3992,18 +4011,25 @@ class WeType : public InputMethodEngineV2 {
     auto *incoming = wire::get(j.get(), "candidates");
     auto *flags = wire::get(j.get(), "cloud");
     const auto loaded = candidateArraySize(s->candidates.get());
-    const bool mayExpand = canExpandCandidates(ic, s);
     if (seq >= s->candidateFetch)
       s->candidateFetch = 0;
-    if (!mayExpand || revision != s->revision)
+    if (revision != s->revision)
       s->pendingCandidateRow = -1;
-    if (!offset && (!mayExpand || revision != s->revision || !s->candidates ||
+    if (!offset && (revision != s->revision || !s->candidates ||
                     candidateArraySize(incoming) >= loaded)) {
       s->candidates.reset(json_object_get(incoming));
       s->cloudFlags.reset(json_object_get(flags));
-    } else if (mayExpand && offset == loaded && revision == s->revision &&
+    } else if (offset && offset == loaded && revision == s->revision &&
                s->candidates && s->cloudFlags &&
                candidateArraySize(incoming) == candidateArraySize(flags)) {
+      // Client-owned panels can change the CommonCandidateList page directly.
+      // Keep that page and highlight when the list grows behind the panel.
+      if (!s->candidateGrid)
+        if (const auto *list = dynamic_cast<const CommonCandidateList *>(
+                ic->inputPanel().candidateList().get())) {
+          s->candidatePage = list->currentPage();
+          s->candidateCursor = list->globalCursorIndex();
+        }
       for (size_t i = 0; i < candidateArraySize(incoming); ++i) {
         json_object_array_add(s->candidates.get(),
             json_object_get(json_object_array_get_idx(incoming, i)));
@@ -4027,12 +4053,19 @@ class WeType : public InputMethodEngineV2 {
       }
     }
     updateCandidates(ic, s);
-    panel(ic, s);
-    if (s->pendingCandidateRow >= 0 && offset && candidateArraySize(incoming))
-      fetchMoreCandidates(ic, s);
+    // A commit clears the client's composition even when the next preedit
+    // has identical text. Candidate-only replies need no repeated update.
+    panel(ic, s, hasCursorCommit ||
+                    (commits && json_object_is_type(commits, json_type_array) &&
+                     json_object_array_length(commits)));
     auto deferred = std::move(s->deferredKeys);
     s->deferredKeys.clear();
     replayDeferredKeys(ic, std::move(deferred));
+    // Single-row panels page through the loaded list themselves. Fill it
+    // in bounded batches so their next-page action can reach late words.
+    if (candidateArraySize(incoming) &&
+        (s->pendingCandidateRow >= 0 || !canExpandCandidates(ic, s)))
+      fetchMoreCandidates(ic, s);
   }
 
   bool usesDesktopKimpanel(InputContext *ic) const {
@@ -4047,7 +4080,7 @@ class WeType : public InputMethodEngineV2 {
 
   void fetchMoreCandidates(InputContext *ic, State *s) {
     const auto loaded = candidateArraySize(s->candidates.get());
-    if (canExpandCandidates(ic, s) && loaded && loaded < size_t(s->candidateTotal) &&
+    if (loaded && loaded < size_t(s->candidateTotal) &&
         !s->candidateFetch && !s->selectionPending && s->inputSeq <= s->applied &&
         send(ic, "poll", "", int(loaded), s->revision))
       s->candidateFetch = s->seq;
@@ -4091,8 +4124,7 @@ class WeType : public InputMethodEngineV2 {
     const int toolsStart = std::min(2, nativeCount);
     s->candidateGrid = s->candidateGrid && (nativeCount || tools) &&
                        canExpandCandidates(ic, s);
-    const int loaded = s->candidateGrid ? candidateDisplayCount(s)
-                                        : std::min(50, nativeCount) + tools;
+    const int loaded = candidateDisplayCount(s);
     if (s->candidateGrid) {
       s->candidateCursor = std::clamp(s->candidateCursor, 0, std::max(0, loaded - 1));
       s->candidatePage = s->candidateCursor / pageSize_;
@@ -4621,6 +4653,8 @@ private:
     // A modifier release after a focus round trip must not toggle language.
     s->modifierCandidate = Key();
     s->selectionPending = false;
+    s->tmuxPrefixPending = false;
+    s->tmuxForwardedKey = FcitxKey_None;
     s->deferredKeys.clear();
     ++s->epoch;
     // Replies for canceled keys belong to the previous epoch. In particular,
@@ -4907,6 +4941,36 @@ public:
     }
     modeChanged(ic, s);
   }
+  static bool passTmuxKey(State *s, const KeyEvent &event) {
+    const auto key = event.key();
+    const auto sym = key.sym();
+    if (sym == s->tmuxForwardedKey) {
+      if (event.isRelease())
+        s->tmuxForwardedKey = FcitxKey_None;
+      return true;
+    }
+    const bool pressedKey = !event.isRelease() && !key.isModifier();
+    if (pressedKey)
+      s->tmuxForwardedKey = FcitxKey_None;
+    if (s->tmuxPrefixPending) {
+      s->modifierCandidate = Key();
+      if (pressedKey) {
+        s->tmuxPrefixPending = false;
+        s->tmuxForwardedKey = sym;
+      }
+      return true;
+    }
+    if (pressedKey && key.check(FcitxKey_B, KeyState::Ctrl) &&
+        s->preedit.empty() && s->englishWord.empty() &&
+        s->numericPreview.empty() && !s->vMode && s->vMenu == VMenu::None) {
+      s->tmuxPrefixPending = true;
+      s->tmuxForwardedKey = sym;
+      s->modifierCandidate = Key();
+      return true;
+    }
+    return false;
+  }
+
   void keyEvent(const InputMethodEntry &, KeyEvent &e) override {
     auto key = e.key();
     auto *ic = e.inputContext();
@@ -5058,6 +5122,9 @@ public:
         return;
       }
     }
+    // tmux owns the key after an idle Ctrl+B, including repeats and release.
+    if (!replayingForwarded_ && passTmuxKey(s, e))
+      return;
     if (!s->numericPreview.empty() &&
         (!symbolAutoChange_ || s->english || englishPunctuation(s) || s->fullWidth))
       flushNumericPreview(ic, s);
@@ -5774,10 +5841,17 @@ public:
     if (composing && (pageDown || pageUp)) {
       if (list) {
         if (pageDown) {
-          if (list->hasNext())
+          if (list->hasNext()) {
             list->next();
-        } else if (list->hasPrev())
-          list->prev();
+          } else if (list->totalSize() < s->candidateTotal + vToolCount(s)) {
+            s->pendingCandidateRow = list->currentPage() + 1;
+            fetchMoreCandidates(ic, s);
+          }
+        } else {
+          s->pendingCandidateRow = -1;
+          if (list->hasPrev())
+            list->prev();
+        }
         s->candidatePage = list->currentPage();
         s->candidateCursor = list->globalCursorIndex();
         ic->updateUserInterface(UserInterfaceComponent::InputPanel);
