@@ -122,6 +122,8 @@ static std::mutex business_task_mutex;
 static std::vector<unsigned char> business_task_response;
 
 static void business_log(int level, const char *message) {
+  if (getenv("WETYPE_VOICE_STREAM") && level < 3)
+    return;
   fprintf(stderr, "BUSINESS[%d] %s\n", level, message ? message : "");
 }
 static void business_init_callback(void *, int error, bool has_uin,
@@ -398,6 +400,7 @@ static bool save_business_identity(const char *path,
   return ok;
 }
 
+#include "native_voice.hpp"
 static void business_service() {
   const char *identity_path = getenv("WETYPE_IDENTITY_FILE");
   BusinessIdentity identity = load_business_identity(identity_path);
@@ -439,12 +442,13 @@ static void business_service() {
   std::string existing_uin =
       starting_uin ? std::to_string(starting_uin) : std::string();
   const char *business_work = getenv("WETYPE_WORK_DIR");
+  const std::string default_business_work = workspace_root + "/business";
   if (!business_work || !*business_work)
-    business_work = "/work/business";
+    business_work = default_business_work.c_str();
   mkdir(business_work, 0700);
   BusinessNetworkConfig network{5,
                                 0,
-                                "2.2.3(657)",
+                                upstream_app_version.c_str(),
                                 identity.model.c_str(),
                                 "",
                                 identity.device_code.c_str(),
@@ -479,6 +483,20 @@ static void business_service() {
     identity.uin = business_init_uin.load();
     save_business_identity(identity_path, identity);
   }
+  if (getenv("WETYPE_VOICE_STREAM")) {
+    if (business_init_error != 0 || !business_init_uin)
+      _exit(78);
+    if (!starting_uin) {
+      const auto uin = std::to_string(business_init_uin.load());
+      ((void (*)(const char *))syms.at("_business_reset_uin"))(uin.c_str());
+      // Apply the newly registered identity before its first voice request,
+      // as in the existing one-shot business path. This runs while capture
+      // is already in progress and is unnecessary on subsequent sessions.
+      usleep(750000);
+    }
+    native_voice::run();
+    _exit(0);
+  }
   int pairing_task = -1;
   std::string collected_voice_text;
   uint32_t operation_subcommand = 0;
@@ -496,6 +514,10 @@ static void business_service() {
     operation_subcommand = 36;
   else if (getenv("WETYPE_SEND_CLIPBOARD_IMAGE"))
     operation_subcommand = 36;
+  else if (getenv("WETYPE_SEND_CLIPBOARD_IMAGE_COS"))
+    operation_subcommand = 36;
+  else if (getenv("WETYPE_APPLY_COS_TOKEN"))
+    operation_subcommand = 60;
   else if (getenv("WETYPE_SET_FUNCTIONS"))
     operation_subcommand = 39;
   else if (getenv("WETYPE_VOICE_FILE"))
@@ -526,9 +548,9 @@ static void business_service() {
     std::vector<std::vector<unsigned char>> task_requests;
     uint32_t command_id = 4814;
     uint32_t wire_subcommand = operation_subcommand;
-    if (operation_subcommand != 1000 && operation_subcommand != 1001 &&
-        operation_subcommand != 1002 && operation_subcommand != 1003 &&
-        operation_subcommand != 1004) {
+    if (operation_subcommand != 60 && operation_subcommand != 1000 &&
+        operation_subcommand != 1001 && operation_subcommand != 1002 &&
+        operation_subcommand != 1003 && operation_subcommand != 1004) {
       protobuf_uint(request, 1, business_init_uin.load());
       protobuf_uint(request, 2, 5);
     }
@@ -536,7 +558,7 @@ static void business_service() {
       std::vector<unsigned char> device;
       protobuf_string(device, 1, identity.model);
       protobuf_uint(device, 2, 5);
-      protobuf_string(device, 4, "2.2.3(657)");
+      protobuf_string(device, 4, upstream_app_version);
       protobuf_uint(device, 5, 1);
       protobuf_string(request, 3,
                       std::string(reinterpret_cast<const char *>(device.data()),
@@ -546,7 +568,8 @@ static void business_service() {
     } else if (operation_subcommand == 32) {
       protobuf_string(request, 3, getenv("WETYPE_CONFIRM_BIND_ID"));
     } else if (operation_subcommand == 34) {
-      protobuf_uint(request, 3, 31); // devices, clipboard, hotwords and dict
+      // Read pending invitations without consuming any transfer code.
+      protobuf_uint(request, 3, getenv("WETYPE_PENDING_FILE_INVITE") ? 65 : 31);
       // GetGroupInfoReq.current_clipboard_version.  Both native desktop
       // clients send their last accepted version as the synchronization
       // cursor. The client still compares the response because the service
@@ -563,7 +586,19 @@ static void business_service() {
                     strtoull(getenv("WETYPE_SET_FUNCTIONS"), nullptr, 10));
     } else if (operation_subcommand == 36) {
       std::vector<unsigned char> clipboard;
-      if (const char *imagePath = getenv("WETYPE_SEND_CLIPBOARD_IMAGE")) {
+      if (const char *cosJsonPath = getenv("WETYPE_SEND_CLIPBOARD_IMAGE_COS")) {
+        std::ifstream jsonFile(cosJsonPath, std::ios::binary);
+        std::string bytes(16385, '\0');
+        jsonFile.read(bytes.data(), bytes.size());
+        bytes.resize(jsonFile.gcount());
+        if (bytes.empty() || bytes.size() > 16384 || jsonFile.bad())
+          _exit(93);
+        auto descriptor = wire::parse(bytes);
+        if (!descriptor || !json_object_is_type(descriptor.get(), json_type_object))
+          _exit(93);
+        protobuf_uint(clipboard, 2, 6); // TypeImage (COS JSON)
+        protobuf_string(clipboard, 6, bytes);
+      } else if (const char *imagePath = getenv("WETYPE_SEND_CLIPBOARD_IMAGE")) {
         std::ifstream image(imagePath, std::ios::binary);
         std::string bytes((std::istreambuf_iterator<char>(image)), {});
         if (bytes.empty() || bytes.size() > 8388608)
@@ -586,6 +621,14 @@ static void business_service() {
       clock_gettime(CLOCK_REALTIME, &now);
       protobuf_uint(request, 5,
                     uint64_t(now.tv_sec) * 1000 + now.tv_nsec / 1000000);
+    } else if (operation_subcommand == 60) {
+      std::string param = getenv("WETYPE_APPLY_COS_TOKEN");
+      if (param.size() > 1024)
+        _exit(93);
+      protobuf_uint(request, 1, 6); // biz = 6 (clipboard)
+      if (!param.empty())
+        protobuf_string(request, 2, param);
+      protobuf_uint(request, 3, 3); // HTTPMethod = 3
     } else if (operation_subcommand == 1000) {
       std::ifstream voice(getenv("WETYPE_VOICE_FILE"), std::ios::binary);
       std::string audio((std::istreambuf_iterator<char>(voice)), {});
@@ -848,6 +891,7 @@ static void business_service() {
   std::string response_clipboard_binary;
   std::string response_clipboard;
   auto devices = wire::Json(json_object_new_array());
+  auto pendingInvites = wire::Json(json_object_new_array());
   if (operation_subcommand == 34) {
     response_error_code =
         protobuf_uint_field(business_task_response, 2, UINT64_MAX);
@@ -856,6 +900,19 @@ static void business_service() {
       group = std::move(groups.front());
       response_group_id = protobuf_uint_field(group, 1, 0);
       response_func_switch = protobuf_uint_field(group, 5, 0);
+      if (getenv("WETYPE_PENDING_FILE_INVITE")) {
+        const auto invites = protobuf_messages_field(group, 7);
+        for (size_t i = 0; i < std::min<size_t>(invites.size(), 32); ++i) {
+          auto invite = wire::object();
+          wire::put(invite.get(), "transfer_code",
+                    protobuf_string_field(invites[i], 1));
+          wire::put(invite.get(), "device_name",
+                    protobuf_string_field(invites[i], 2));
+          wire::put(invite.get(), "sender_uin",
+                    int64_t(protobuf_uint_field(invites[i], 3, 0)));
+          json_object_array_add(pendingInvites.get(), invite.release());
+        }
+      }
       auto hotwords = protobuf_messages_field(group, 4);
       if (!hotwords.empty())
         response_hotword_version = protobuf_uint_field(hotwords.front(), 1, 0);
@@ -893,6 +950,20 @@ static void business_service() {
   if (operation_subcommand == 36)
     response_clipboard_version =
         protobuf_uint_field(business_task_response, 2, 0);
+  std::string response_cos_download_url, response_cos_upload_url;
+  uint64_t response_cos_file_size_limit_in_kb = 0;
+  if (operation_subcommand == 60) {
+    response_cos_download_url =
+        protobuf_string_field(business_task_response, 4);
+    response_cos_upload_url =
+        protobuf_string_field(business_task_response, 5);
+    response_cos_file_size_limit_in_kb =
+        protobuf_uint_field(business_task_response, 6, 0);
+    response_error_code =
+        (!response_cos_upload_url.empty() && !response_cos_download_url.empty())
+            ? 0
+            : UINT64_MAX;
+  }
   std::string response_voice_text;
   std::string response_voice_payload;
   if (operation_subcommand == 1000) {
@@ -1016,8 +1087,17 @@ static void business_service() {
             int64_t(response_transfer_expiration));
   wire::put(report.get(), "dispatch_buf", response_dispatch_buf);
   wire::put(report.get(), "peer_dispatch_buf", response_peer_dispatch_buf);
+  if (operation_subcommand == 60) {
+    wire::put(report.get(), "cos_download_url", response_cos_download_url);
+    wire::put(report.get(), "cos_upload_url", response_cos_upload_url);
+    wire::put(report.get(), "cos_file_size_limit_in_kb",
+              int64_t(response_cos_file_size_limit_in_kb));
+  }
   json_object_object_add(report.get(), "peer", response_peer.release());
   json_object_object_add(report.get(), "devices", devices.release());
+  if (getenv("WETYPE_PENDING_FILE_INVITE"))
+    json_object_object_add(report.get(), "pending_invites",
+                           pendingInvites.release());
   puts(wire::dump(report.get()).c_str());
   fflush(stdout);
   // The original report service owns delayed timers that may outlive this

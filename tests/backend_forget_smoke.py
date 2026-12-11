@@ -1,6 +1,6 @@
 """Verify native candidate blocking and learning reset in disposable stores.
 
-Run with python3 tests/backend_forget_smoke.py --package ./result.
+Run with python3 tests/backend_forget_smoke.py --package ./result --runtime /path/to/runtime.
 """
 
 import argparse
@@ -13,10 +13,11 @@ import tempfile
 
 
 class Backend:
-    def __init__(self, package, root):
+    def __init__(self, package, runtime, root):
         env = {k: v for k, v in os.environ.items() if not k.startswith("WETYPE_")}
         env.update(HOME=str(root), XDG_CONFIG_HOME=str(root / "config"),
-                   XDG_DATA_HOME=str(root / "data"), WETYPE_STATE_DIR=str(root / "state"))
+                   XDG_DATA_HOME=str(root / "data"), WETYPE_RUNTIME_DIR=str(runtime),
+                   WETYPE_STATE_DIR=str(root / "state"), WETYPE_DEBUG="1")
         self.log = tempfile.TemporaryFile(mode="w+")
         self.process = subprocess.Popen(
             [str(package / "bin/fcitx5-wetypex-backend")], env=env, text=True,
@@ -68,13 +69,13 @@ class Backend:
             self.log.close()
 
 
-def check_block_list(package):
+def check_block_list(package, runtime):
     with tempfile.TemporaryDirectory(prefix="wetypex-forget-check-") as directory:
         root = Path(directory)
         config = root / "config/fcitx5"
         config.mkdir(parents=True)
         (config / "wetypex.json").write_text('{"standalone":true}')
-        with Backend(package, root) as backend:
+        with Backend(package, runtime, root) as backend:
             candidates = backend.type("nihao")
             target = candidates["candidates"][0]
             assert target == "你好", candidates
@@ -109,7 +110,7 @@ def check_block_list(package):
             assert not result["commits"], result
         # A fresh process must use the core's persisted block list, rather
         # than a temporary filter in the plugin or in the current session.
-        with Backend(package, root) as backend:
+        with Backend(package, runtime, root) as backend:
             result = backend.type("nihao")
             assert target not in result["candidates"], result
             assert remaining in result["candidates"], result
@@ -117,7 +118,7 @@ def check_block_list(package):
     print("PASS: native forgetting, learned words, stale snapshot rejection, no commit, restart persistence")
 
 
-def check_learning_reset(package):
+def check_learning_reset(package, runtime):
     def choose(backend, result, word):
         return backend.request("select", index=result["candidates"].index(word),
                                revision=result["revision"])
@@ -133,7 +134,7 @@ def check_learning_reset(package):
         (config / "wetypex.json").write_text('{"standalone":true}')
         built_in = "拟好"
         custom = "拟好学生"
-        with Backend(package, root) as backend:
+        with Backend(package, runtime, root) as backend:
             initial_rank = backend.type("nihao")["candidates"].index(built_in)
             assert initial_rank > 0
             assert custom not in backend.type("nihaoxuesheng")["candidates"]
@@ -144,7 +145,7 @@ def check_learning_reset(package):
                 assert not partial["commits"], partial
                 assert choose(backend, partial, "学生")["commits"] == [custom]
 
-        with Backend(package, root) as backend:
+        with Backend(package, runtime, root) as backend:
             trained = backend.type("nihao")
             assert trained["candidates"][0] == built_in, trained
             invalid = backend.request("reset_candidate", index=0,
@@ -161,7 +162,7 @@ def check_learning_reset(package):
             assert removed["preedit"] == "nihaoxuesheng", removed
             assert custom not in removed["candidates"], removed
 
-        with Backend(package, root) as backend:
+        with Backend(package, runtime, root) as backend:
             assert backend.type("nihao")["candidates"].index(built_in) == initial_rank
             assert custom not in backend.type("nihaoxuesheng")["candidates"]
             for _ in range(6):
@@ -174,10 +175,12 @@ def check_learning_reset(package):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--package", type=Path, required=True)
+    parser.add_argument("--runtime", type=Path, required=True)
     args = parser.parse_args()
+    runtime = args.runtime.resolve()
     package = args.package.resolve()
-    check_block_list(package)
-    check_learning_reset(package)
+    check_block_list(package, runtime)
+    check_learning_reset(package, runtime)
 
 
 if __name__ == "__main__":

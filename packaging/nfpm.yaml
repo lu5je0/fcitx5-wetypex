@@ -2,14 +2,14 @@ name: fcitx5-wetypex
 arch: amd64
 platform: linux
 version: "@WETYPEX_VERSION@"
-release: "9"
+release: "@WETYPEX_RELEASE@"
 section: utils
 priority: optional
 maintainer: WeTypeX contributors <https://github.com/panxuc/fcitx5-wetypex>
 description: WeTypeX native Linux input method for Fcitx5
 vendor: WeTypeX contributors
 homepage: https://github.com/panxuc/fcitx5-wetypex
-license: MIT AND curl AND ISC AND BSD-2-Clause AND Apache-2.0
+license: MIT AND curl AND ISC AND BSD-2-Clause AND Apache-2.0 AND (Apache-2.0 WITH LLVM-exception)
 scripts:
   postinstall: "@WETYPEX_PROJECT_ROOT@/packaging/post-install.sh"
 contents:
@@ -18,6 +18,8 @@ contents:
     type: tree
 overrides:
   deb:
+    suggests:
+      - zenity | kdialog
     depends:
       - libc6 (>= 2.35)
       - libstdc++6 (>= 11)
@@ -38,12 +40,20 @@ overrides:
       - bubblewrap
       - util-linux
       - python3
+      - python3-fonttools
+      - python3-pil
+      - fontconfig
+      - libfontconfig1
+      - libwayland-client0
       - pipewire-bin | pipewire
       - ffmpeg
+      - opencc
       - wl-clipboard
       - libnotify-bin
       - pkexec | policykit-1
   rpm:
+    suggests:
+      - (zenity or kdialog)
     depends:
       - glibc
       - libcxx
@@ -56,11 +66,17 @@ overrides:
       - qt6-qtbase
       - qt6-qtsvg
       - qt6-qtwebengine
+      - layer-shell-qt
       - bubblewrap
       - util-linux
       - python3
+      - python3-fonttools
+      - python3-pillow
+      - fontconfig
+      - libwayland-client
       - pipewire-utils
-      - /usr/bin/ffmpeg
+      - (/usr/bin/ffmpeg or (/usr/bin/gst-launch-1.0 and gstreamer1-plugins-base and gstreamer1-plugins-good))
+      - /usr/bin/opencc
       - wl-clipboard
       - libnotify
       - polkit

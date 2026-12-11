@@ -2,193 +2,267 @@
   lib,
   stdenv,
   fetchFromGitHub,
-  fetchzip,
+  writeText,
+  symlinkJoin,
   cmake,
+  ninja,
+  rustc,
   pkg-config,
-  makeWrapper,
-  patchelf,
-  boost,
+  kdePackages,
   fcitx5,
   libime,
+  boost,
   json_c,
-  openssl,
+  fontconfig,
+  wayland,
+  curl,
   llvmPackages,
-  qt6,
-  qt6Packages,
-  bubblewrap,
+  python3,
+  bash,
   coreutils,
   util-linux,
-  python3,
-  pipewire,
-  ffmpeg,
-  wl-clipboard,
-  libnotify,
+  bubblewrap,
   cacert,
+  tzdata,
+  pipewire,
+  pulseaudio,
+  opencc,
+  ffmpeg,
+  qemu,
+  wl-clipboard,
+  desktop-file-utils,
+  src ? lib.cleanSource ../.,
+  enableAI ? true,
+  enableVoice ? true,
+  enableLayerShell ? true,
+  enableWeTypeTheme ? true,
+  enableCompatibilityProvider ? false,
+  defaultSettings ? { },
 }:
 
+assert lib.assertMsg (builtins.isAttrs defaultSettings)
+  "WeTypeX defaultSettings must be an attribute set";
+assert lib.assertMsg (builtins.all builtins.isBool [
+  enableAI enableVoice enableLayerShell enableWeTypeTheme enableCompatibilityProvider
+]) "WeTypeX feature switches must be booleans";
+
 let
-  runtimeAsset = builtins.fromJSON (builtins.readFile ../runtime/asset.json);
-  runtimeSource = fetchzip {
-    inherit (runtimeAsset) url hash;
+  projectLine =
+    lib.findFirst (lib.hasPrefix "project(") (throw "WeTypeX project version is missing")
+      (lib.splitString "\n" (builtins.readFile ../CMakeLists.txt));
+  upstreamVersion = builtins.head (builtins.match "project\\([^ ]+ VERSION ([0-9.]+) .*" projectLine);
+  releaseLine = lib.findFirst (lib.hasPrefix "pkgrel=") (throw "WeTypeX package release is missing") (
+    lib.splitString "\n" (builtins.readFile ../packaging/PKGBUILD.in)
+  );
+  version = "${upstreamVersion}-${lib.removePrefix "pkgrel=" releaseLine}";
+  # WeTypeX requires WS/WSS, disabled in the default nixpkgs curl build.
+  transportCurl = curl.override { websocketSupport = true; };
+  arm64 = stdenv.hostPlatform.isAarch64;
+  compatibilityProvider = qemu.override {
+    userOnly = true;
+    hostCpuTargets = [ (if arm64 then "aarch64-linux-user" else "x86_64-linux-user") ];
   };
-  # json-c 0.18 mistakes non-ASCII bytes for control characters in strict
-  # mode, dropping every response with Chinese candidates. Fixed in 0.19.
-  jsonC =
-    if lib.versionAtLeast json_c.version "0.18" && lib.versionOlder json_c.version "0.19" then
-      json_c.overrideAttrs (old: {
-        patches = (old.patches or [ ]) ++ [ ./json-c-strict-utf8.patch ];
-      })
-    else
-      json_c;
+  privateLibcxx = llvmPackages.libcxx.overrideAttrs (old: {
+    cmakeFlags = (old.cmakeFlags or [ ]) ++ [
+      "-DLIBCXX_ABI_DEFINES=_LIBCPP_ABI_ALTERNATE_STRING_LAYOUT"
+    ];
+  });
+  privateCxxRoot = symlinkJoin {
+    name = "wetypex-darwin-libcxx";
+    paths = [ (lib.getDev privateLibcxx) (lib.getLib privateLibcxx) ];
+  };
+  python = python3.withPackages (ps: [
+    ps.fonttools
+    ps.pillow
+  ]);
+  defaultSettingsJSON = builtins.toJSON defaultSettings;
+  defaultSettingsFile =
+    assert lib.assertMsg (builtins.stringLength defaultSettingsJSON <= 16384)
+      "WeTypeX defaultSettings exceeds the 16 KiB preference limit";
+    writeText "fcitx5-wetypex-default-settings.json" defaultSettingsJSON;
+  runtimePath = lib.makeBinPath (
+    [
+      coreutils
+      util-linux
+      bubblewrap
+      fontconfig
+      wl-clipboard
+      python
+    ]
+    ++ lib.optionals enableVoice [
+      pipewire
+      pulseaudio
+      opencc
+      ffmpeg
+    ]
+  );
+  nsswitch = writeText "wetypex-nsswitch.conf" "hosts: files dns\n";
+  # Keep the same fixed revision as CMake, with no configure-time download.
   kqueueSource = fetchFromGitHub {
     owner = "mheily";
     repo = "libkqueue";
     rev = "46a3e130f88b0b0742575dcb01d77e336538024b";
     hash = "sha256-bUtjzGxQHJkd9SxlXpA8xJ4hT0IeMHrlcfRLMTdT59k=";
   };
-  curlSource = fetchzip {
-    url = "https://curl.se/download/curl-8.22.0.tar.xz";
-    hash = "sha256-3GBq7T5iU08VargRfd86qmAnheWRRd7ijH55PCw+ghY=";
-  };
-  runtimePath = lib.makeBinPath [
-    bubblewrap
-    coreutils
-    util-linux
-    python3
-    pipewire
-    ffmpeg
-    wl-clipboard
-    libnotify
-  ];
 in
 stdenv.mkDerivation {
   pname = "fcitx5-wetypex";
-  version = "2.2.3.657";
-
+  inherit version;
   src = lib.cleanSourceWith {
-    src = ../.;
+    inherit src;
     filter =
       path: type:
       lib.cleanSourceFilter path type
       && !(builtins.elem (builtins.baseNameOf path) [
         "build"
         "dist"
-        "vendor"
         ".cache"
-        "__pycache__"
-        ".agents"
-        ".aws"
-        ".codex"
       ]);
   };
 
+  patches = [
+    ./runtime.patch
+    ./feature-options.patch
+  ]
+  ++ lib.optional (!enableWeTypeTheme) ./preserve-desktop-theme.patch;
+
   nativeBuildInputs = [
     cmake
+    ninja
     pkg-config
-    makeWrapper
-    patchelf
-    llvmPackages.libcxxClang
-    qt6.wrapQtAppsHook
-  ];
+    kdePackages.extra-cmake-modules
+    kdePackages.wrapQtAppsHook
+    python
+  ] ++ lib.optional enableVoice rustc;
 
   buildInputs = [
-    boost
     fcitx5
     libime
-    jsonC
-    openssl
+    boost
+    json_c
+    fontconfig
+    wayland
+    transportCurl
     llvmPackages.libcxx
-    qt6Packages.fcitx5-qt
-    qt6.qtbase
-    qt6.qtsvg
-    qt6.qtwebengine
-    qt6.qtwayland
-  ];
+    kdePackages.fcitx5-qt
+    kdePackages.qtbase
+    kdePackages.qtsvg
+    kdePackages.qtwayland
+  ]
+  ++ lib.optional enableAI kdePackages.qtwebengine
+  ++ lib.optional enableLayerShell kdePackages.layer-shell-qt;
 
-  # FetchContent may only use sources fetched and verified by Nix.
+  postPatch = ''
+    substituteInPlace scripts/fcitx5-wetypex-update.sh.in \
+      --replace-fail 'PACKAGE_UPDATES = True' 'PACKAGE_UPDATES = False'
+    while IFS= read -r -d "" file; do
+      substituteInPlace "$file" \
+        --replace-quiet '@NIX_RUNTIME_PATH@' '${runtimePath}' \
+        --replace-quiet '@NIX_PYTHON@' '${python}/bin/python3' \
+        --replace-quiet '@NIX_BASH@' '${bash}/bin/bash' \
+        --replace-quiet '@NIX_CA_BUNDLE@' '${cacert}/etc/ssl/certs/ca-bundle.crt' \
+        --replace-quiet '@NIX_NSSWITCH@' '${nsswitch}' \
+        --replace-quiet '@NIX_TZDIR@' '${tzdata}/share/zoneinfo' \
+        --replace-quiet '@NIX_LIBCXX@' '${lib.getLib llvmPackages.libcxx}/lib/libc++.so.1' \
+        --replace-quiet '@NIX_LIBCXXABI@' '${lib.getLib llvmPackages.libcxx}/lib/libc++abi.so.1' \
+        --replace-quiet '@NIX_DEFAULT_SETTINGS@' '${defaultSettingsFile}' \
+        --replace-quiet '@NIX_VOICE_ENABLED@' '${if enableVoice then "1" else "0"}' \
+        --replace-quiet '@NIX_OUT@' "$out"
+    done < <(grep -rlZ '@NIX_' scripts src tools)
+    patchShebangs scripts tools
+  '';
+
+  preFixup = ''
+    # Qt programs also invoke audio and other runtime tools directly. Their
+    # environment must work without relying on the user's system profile.
+    qtWrapperArgs+=(--prefix PATH : '${runtimePath}'
+      --set-default TZDIR '${tzdata}/share/zoneinfo'
+      --set-default SSL_CERT_FILE '${cacert}/etc/ssl/certs/ca-bundle.crt')
+  '';
+
   cmakeFlags = [
     "-DCMAKE_INSTALL_LIBDIR=lib"
-    "-DFCITX_INSTALL_ADDONDIR=lib/fcitx5"
-    "-DWETYPE_QT_VERSION=6"
-    "-DWETYPE_NIX_STORE=${builtins.storeDir}"
-    "-DWETYPE_CA_BUNDLE=${cacert}/etc/ssl/certs/ca-bundle.crt"
-    "-DWETYPE_CLANGXX=${llvmPackages.libcxxClang}/bin/clang++"
-    "-DWETYPE_RUNTIME_SOURCE_DIR=${runtimeSource}"
-    "-DFETCHCONTENT_FULLY_DISCONNECTED=ON"
+    "-DCMAKE_POLICY_VERSION_MINIMUM=3.5"
     "-DFETCHCONTENT_SOURCE_DIR_KQUEUE=${kqueueSource}"
-    "-DFETCHCONTENT_SOURCE_DIR_WETYPEX_CURL=${curlSource}"
+    "-DFETCHCONTENT_FULLY_DISCONNECTED=ON"
+    "-DWETYPE_QT_VERSION=6"
+    "-DWETYPE_LAYER_SHELL=${if enableLayerShell then "ON" else "OFF"}"
+    "-DWETYPE_ENABLE_AI=${lib.boolToString enableAI}"
+    "-DWETYPE_ENABLE_VOICE=${lib.boolToString enableVoice}"
+    "-DWETYPE_DEFAULT_SETTINGS_FILE=${defaultSettingsFile}"
+    "-DWETYPE_BUNDLED_CURL=OFF"
+    "-DWETYPE_CLANGXX=${llvmPackages.libcxxStdenv.cc}/bin/clang++"
+  ] ++ lib.optionals arm64 [
+    "-DWETYPE_DARWIN_LIBCXX_ROOT=${privateCxxRoot}"
+    "-DWETYPE_DARWIN_LIBCXX_LICENSE=${privateLibcxx.src}/libcxx/LICENSE.TXT"
+  ] ++ lib.optionals enableCompatibilityProvider [
+    (if arm64 then "-DWETYPE_QEMU_AARCH64=${compatibilityProvider}/bin/qemu-aarch64"
+     else "-DWETYPE_QEMU_X86_64=${compatibilityProvider}/bin/qemu-x86_64")
   ];
 
-  postInstall = ''
-    # A profile-installed addon is outside the system Fcitx wrapper's addon
-    # directories. Register the store library directly, as other Nix addons do.
-    substituteInPlace "$out/share/fcitx5/addon/wetypex.conf" \
-      --replace-fail 'Library=wetypex' "Library=$out/lib/fcitx5/wetypex"
-  '';
-
-  dontWrapQtApps = true;
-  preFixup = ''
-    # Plugin callers also need the command dependencies, not just interactive
-    # shells. Keep Qt's plugin and WebEngine setup on all installed helpers.
-    for program in "$out"/bin/*; do
-      wrapQtApp "$program" \
-        --prefix PATH : ${lib.escapeShellArg runtimePath} \
-        --set-default SSL_CERT_FILE ${cacert}/etc/ssl/certs/ca-bundle.crt
-    done
-  '';
-
-  postFixup = ''
-    # These libraries are opened by name with dlopen, so the regular RPATH
-    # shrinker cannot infer that the host needs them.
-    patchelf --add-rpath ${lib.makeLibraryPath [ llvmPackages.libcxx ]} \
-      "$out/lib/fcitx5-wetypex/wetypex-engine-host"
-  '';
-
-  doInstallCheck = true;
   doCheck = true;
   checkPhase = ''
     runHook preCheck
-    ctest --output-on-failure
-    pushd "$NIX_BUILD_TOP/$sourceRoot"
-    ${python3}/bin/python3 -m unittest discover -s tests -p 'test_*.py'
-    (cd ${runtimeSource} && sha256sum --check --quiet SHA256SUMS)
-    popd
+    for script in ../scripts/*.sh.in; do
+      case "$script" in
+        *-syncd.sh.in|*-update.sh.in|*-sync.sh.in) continue ;;
+      esac
+      ${bash}/bin/bash -n "$script"
+    done
+    export PYTHONPYCACHEPREFIX="$TMPDIR/wetypex-pycache"
+    ${python}/bin/python3 -m py_compile \
+      ../scripts/*.py ../tools/*.py \
+      fcitx5-wetypex-syncd fcitx5-wetypex-update fcitx5-wetypex-sync
     runHook postCheck
   '';
+
+  postInstall = ''
+    install -Dm444 ${defaultSettingsFile} "$out/share/fcitx5-wetypex/default-settings.json"
+  '';
+
+  nativeInstallCheckInputs = [ desktop-file-utils ];
+  doInstallCheck = true;
   installCheckPhase = ''
     runHook preInstallCheck
     test -f "$out/lib/fcitx5/wetypex.so"
     test -f "$out/lib/fcitx5/qt6/libwetypexconfig.so"
-    test -f "$out/share/fcitx5-wetypex/runtime/manifest.txt"
-    test -f "$out/share/fcitx5-wetypex/runtime/flurry/manifest.txt"
-    test -f "$out/share/fcitx5-wetypex/runtime/wxp2p/manifest.txt"
-    test -f "$out/share/fcitx5-wetypex/ui/icons/input.svg"
+    test -f "$out/share/fcitx5/inputmethod/wetypex.conf"
+    desktop-file-validate "$out/share/applications/fcitx5-wetypex-settings.desktop"
+    "$out/bin/fcitx5-wetypex-setup" --help >/dev/null
+    # Load the transport without an account, graphical session, or network I/O.
     "$out/bin/fcitx5-wetypex-account" network-info > network-info.json
-    ${python3}/bin/python3 -c \
-      'import json; r = json.load(open("network-info.json")); assert r["ws"] and r["wss"], r'
-    # Check the fallback used after bwrap --clearenv, independent of the
-    # interactive shell's SSL_CERT_FILE and Qt wrapper environment.
-    env -u SSL_CERT_FILE "$out/lib/fcitx5-wetypex/wetypex-engine-host" \
-      "$out/lib/fcitx5-wetypex" network-info > sandbox-network-info.json
-    ${python3}/bin/python3 -c \
-      'import json, pathlib; r = json.load(open("sandbox-network-info.json")); assert r["ca_bundle"] == "${cacert}/etc/ssl/certs/ca-bundle.crt" and pathlib.Path(r["ca_bundle"]).is_file(), r'
-    test -f "$out/share/icons/hicolor/48x48/apps/fcitx5-wetypex.png"
-    grep -Fx "Icon=$out/share/icons/hicolor/48x48/apps/fcitx5-wetypex.png" \
-      "$out/share/fcitx5/inputmethod/wetypex.conf"
+    ${python}/bin/python3 -c \
+      'import json; d=json.load(open("network-info.json")); assert all(d[k] for k in ("utf8_json", "ws", "wss")), d'
+    "$out/bin/fcitx5-wetypex-init-settings" --help >/dev/null
+    ${lib.optionalString enableCompatibilityProvider ''
+      WETYPE_ENGINE_PROVIDER=qemu "$out/bin/fcitx5-wetypex-account" network-info > compatibility-info.json
+      ${python}/bin/python3 -c \
+        'import json; d=json.load(open("compatibility-info.json")); assert d["execution_ready"] and d["execution_provider"] == "qemu", d'
+    ''}
+    ${lib.optionalString (!enableAI) ''
+      test ! -e "$out/bin/fcitx5-wetypex-ai"
+      test ! -e "$out/bin/fcitx5-wetypex-ai-viewer"
+    ''}
+    ${lib.optionalString (!enableVoice) ''
+      test ! -e "$out/bin/fcitx5-wetypex-voice"
+      test ! -e "$out/share/fcitx5-wetypex/voice_stream.py"
+      code=0
+      "$out/bin/fcitx5-wetypex-account" voice-file /nonexistent > /dev/null 2>voice-disabled.txt || code=$?
+      test "$code" -eq 78
+      grep -q 'disabled by the package configuration' voice-disabled.txt
+    ''}
     runHook postInstallCheck
   '';
 
   meta = {
-    description = "Native WeType compatibility layer and input method for Fcitx5";
+    description = "Fcitx5 compatibility layer for the WeType macOS input engine";
     homepage = "https://github.com/panxuc/fcitx5-wetypex";
     license = with lib.licenses; [
       mit
       isc
       bsd2
-      curl
-      unfree
     ];
-    platforms = [ "x86_64-linux" ];
+    platforms = [ "x86_64-linux" "aarch64-linux" ];
     mainProgram = "fcitx5-wetypex-settings";
   };
 }

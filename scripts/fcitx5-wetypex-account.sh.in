@@ -3,6 +3,9 @@ set -eu
 umask 077
 
 command_name="${1:-}"
+if [ "$command_name" = voice-file ]; then
+  exec @CMAKE_INSTALL_FULL_BINDIR@/fcitx5-wetypex-voice transcribe "${2:-}"
+fi
 if [ "$command_name" = network-info ]; then
   support="${WETYPE_SUPPORT_DIR:-@WETYPE_SUPPORT_DIR@}"
   exec "$support/wetypex-engine-host" "$support" network-info
@@ -34,6 +37,11 @@ case "$command_name" in
       echo "confirm-bind requires the bind id returned by pairing-status" >&2
       exit 64
     }
+    ;;
+  pending-file-invite)
+    operation_name=WETYPE_GROUP_INFO
+    operation_value=0
+    pending_file_invite=1
     ;;
   group-info)
     operation_name=WETYPE_GROUP_INFO
@@ -74,6 +82,36 @@ PY
     test "$image_size" -gt 0 -a "$image_size" -le 8388608 || {
       echo "clipboard image must be 1..8388608 bytes" >&2; exit 64
     }
+    ;;
+  send-image-cos)
+    operation_name=WETYPE_SEND_CLIPBOARD_IMAGE_COS
+    operation_value=/work/business/clipboard-upload.json
+    group_id="${2:-}"
+    cos_json_source="${3:-}"
+    case "$group_id" in *[!0-9]*|'') echo "send-image-cos requires GROUP_ID and JSON_FILE" >&2; exit 64 ;; esac
+    test -f "$cos_json_source" || { echo "send-image-cos requires a readable JSON file" >&2; exit 64; }
+    cos_json_size="$(wc -c < "$cos_json_source")"
+    test "$cos_json_size" -gt 0 -a "$cos_json_size" -le 16384 || {
+      echo "clipboard COS descriptor must be 1..16384 bytes" >&2; exit 64
+    }
+    ;;
+  apply-cos-token)
+    operation_name=WETYPE_APPLY_COS_TOKEN
+    if [ -n "${2:-}" ]; then
+      operation_value="$2"
+    else
+      operation_value='{"log_fully_custom_path": "mac_clipboard.png"}'
+    fi
+    python3 - "$operation_value" <<'PY'
+import json, sys
+value = sys.argv[1]
+try:
+    valid = len(value.encode("utf-8")) <= 1024 and isinstance(json.loads(value), dict)
+except (ValueError, RecursionError):
+    valid = False
+if not valid:
+    raise SystemExit("apply-cos-token requires a JSON object up to 1024 bytes")
+PY
     ;;
   voice-file)
     operation_name=WETYPE_VOICE_FILE
@@ -123,12 +161,13 @@ PY
     case "$operation_value" in *[!0-9]*|'') echo "unbind requires a device UIN" >&2; exit 64 ;; esac
     ;;
   *)
-    echo "usage: fcitx5-wetypex-account network-info | sync-now | pairing-code | pairing-status CODE | confirm-bind BIND_ID | group-info [CURRENT_CLIPBOARD_VERSION] | set-functions GROUP_ID MASK | send-clipboard GROUP_ID TEXT | send-image GROUP_ID PNG_FILE | voice-file OPUS_FILE | p2p-code [TRANSFER_INFO_JSON] | p2p-peer CODE | p2p-init UIN [TRANSFER_INFO_JSON] | unbind UIN" >&2
+    echo "usage: fcitx5-wetypex-account network-info | sync-now | pairing-code | pairing-status CODE | confirm-bind BIND_ID | pending-file-invite | group-info [CURRENT_CLIPBOARD_VERSION] | set-functions GROUP_ID MASK | send-clipboard GROUP_ID TEXT | send-image GROUP_ID PNG_FILE | send-image-cos GROUP_ID JSON_FILE | apply-cos-token [PARAM_JSON] | voice-file OPUS_FILE | p2p-code [TRANSFER_INFO_JSON] | p2p-peer CODE | p2p-init UIN [TRANSFER_INFO_JSON] | unbind UIN" >&2
     exit 64
     ;;
 esac
 
-. "@CMAKE_INSTALL_FULL_DATADIR@/fcitx5-wetypex/runtime-path.sh"
+runtime="${WETYPE_RUNTIME_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/fcitx5-wetypex/runtime}"
+. "@CMAKE_INSTALL_FULL_DATADIR@/fcitx5-wetypex/runtime-lease.sh"
 state="${WETYPE_ACCOUNT_STATE_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/fcitx5-wetypex/account}"
 support="${WETYPE_SUPPORT_DIR:-@WETYPE_SUPPORT_DIR@}"
 test -f "$runtime/manifest.txt" || {
@@ -145,6 +184,11 @@ if [ "$command_name" = send-image ]; then
   cp "$image_source" "$state/business/clipboard-upload.bin"
   chmod 600 "$state/business/clipboard-upload.bin"
   trap 'rm -f "$state/business/clipboard-upload.bin"' EXIT
+fi
+if [ "$command_name" = send-image-cos ]; then
+  cp "$cos_json_source" "$state/business/clipboard-upload.json"
+  chmod 600 "$state/business/clipboard-upload.json"
+  trap 'rm -f "$state/business/clipboard-upload.json"' EXIT
 fi
 if [ "$command_name" = voice-file ]; then
   cp "$voice_source" "$state/business/voice-input.opus"
@@ -163,17 +207,18 @@ run_original() {
   # Pairing, settings and background sync share the same original account
   # database. Wait for the current short operation instead of surfacing an
   # intermittent failure when two callers overlap.
-  @CMAKE_INSTALL_FULL_BINDIR@/fcitx5-wetypex-bwrap --unshare-pid --die-with-parent \
-      --proc /proc --dev /dev --tmpfs /tmp \
+  env -i PATH="${PATH:-/usr/bin:/bin}" "${WETYPE_SANDBOX:-@WETYPE_SANDBOX@}" --unshare-pid --die-with-parent \
+      --ro-bind /usr /usr --symlink usr/lib /lib --ro-bind-try /lib64 /lib64 \
+      --symlink usr/bin /bin --proc /proc --dev /dev --tmpfs /tmp \
       --dir /etc --ro-bind /etc/resolv.conf /etc/resolv.conf \
       --ro-bind /etc/hosts /etc/hosts \
       --ro-bind /etc/nsswitch.conf /etc/nsswitch.conf \
       --ro-bind-try /etc/ssl /etc/ssl --ro-bind-try /etc/pki /etc/pki \
       --ro-bind-try /etc/ca-certificates /etc/ca-certificates \
       --ro-bind "$runtime" /input --ro-bind "$support" /support \
-      --bind "$state" /work --chdir /work --clearenv \
+      --bind "$state" /work --chdir /work \
       --setenv PATH /usr/bin --setenv HOME /work \
-      --setenv WETYPE_SUPPORT_DIR /support \
+      --setenv WETYPE_SUPPORT_DIR /support --setenv WETYPE_ENGINE_PROVIDER "${WETYPE_ENGINE_PROVIDER:-auto}" \
       --setenv WETYPE_DEVICE_MODEL "$model" \
       --setenv WETYPE_WORK_DIR /work/business \
       --setenv WETYPE_IDENTITY_FILE /work/identity.json \
@@ -181,6 +226,7 @@ run_original() {
       --setenv WETYPE_GROUP_ID "${group_id:-0}" \
       --setenv WETYPE_VOICE_POLISH "${WETYPE_VOICE_POLISH:-1}" \
       --setenv WETYPE_P2P_INFO_FILE /work/business/p2p-info.json \
+      ${pending_file_invite:+--setenv WETYPE_PENDING_FILE_INVITE 1} \
       --setenv "$operation_name" "$operation_value" \
       /support/wetypex-engine-host /input business-service 2>"$log"
 }
@@ -223,6 +269,19 @@ elif command == "confirm-bind":
               "group_id": data.get("group_id", 0),
               "error": transport_error,
               "service_error": service_error}
+elif command == "pending-file-invite":
+    service_error = data.get("response_error_code", -1)
+    peers = {d.get("uin") for d in data.get("devices", [])}
+    invites = [i for i in data.get("pending_invites", [])
+               if isinstance(i, dict) and i.get("sender_uin") in peers
+               and i.get("sender_uin") != data.get("uin")
+               and isinstance(i.get("transfer_code"), str)
+               and 0 < len(i["transfer_code"]) <= 1024
+               and all(32 < ord(c) < 127 for c in i["transfer_code"])]
+    result = {"ok": transport_error == 0 and service_error == 0,
+              "pending_invites": invites, "self_uin": data.get("uin", 0),
+              "devices": data.get("devices", []),
+              "error": transport_error, "service_error": service_error}
 elif command == "group-info":
     service_error = data.get("response_error_code", -1)
     result = {"ok": transport_error == 0 and service_error == 0,
@@ -239,10 +298,19 @@ elif command == "group-info":
               "clipboard_from_uin": data.get("clipboard_from_uin", 0),
               "hotword_version": data.get("hotword_version", 0),
               "error": transport_error, "service_error": service_error}
-elif command in ("send-clipboard", "send-image"):
+elif command in ("send-clipboard", "send-image", "send-image-cos"):
     service_error = data.get("response_error_code", -1)
     result = {"ok": transport_error == 0 and service_error == 0,
               "version": data.get("clipboard_version", 0),
+              "error": transport_error, "service_error": service_error}
+elif command == "apply-cos-token":
+    service_error = data.get("response_error_code", -1)
+    upload_url = data.get("cos_upload_url", "")
+    download_url = data.get("cos_download_url", "")
+    result = {"ok": transport_error == 0 and service_error == 0 and bool(upload_url) and bool(download_url),
+              "upload_url": upload_url,
+              "download_url": download_url,
+              "file_size_limit_in_kb": data.get("cos_file_size_limit_in_kb", 0),
               "error": transport_error, "service_error": service_error}
 elif command == "voice-file":
     text = data.get("voice_text", "")

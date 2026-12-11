@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """Download verified WeTypeX release updates for the current Linux family."""
 
+import argparse
 import fcntl
 import hashlib
+import html
 import json
 import os
 import pathlib
+import platform
 import re
 import shutil
 import subprocess
@@ -18,20 +21,25 @@ CURRENT_VERSION = "@PROJECT_VERSION@"
 CURRENT_PACKAGE_RELEASE = "@WETYPE_PACKAGE_RELEASE@"
 RELEASE_API = os.environ.get(
     "WETYPE_UPDATE_API",
-    "https://api.github.com/repos/panxuc/fcitx5-wetypex/releases/latest",
+    "https://api.github.com/repos/panxuc/fcitx5-wetypex/releases?per_page=100",
 )
 CHECK_INTERVAL = 24 * 60 * 60
 RETRY_INTERVAL = 60 * 60
+PROMPT_TIMEOUT = 120
+PACKAGE_UPDATES = True
 
 
 def version_tuple(value):
+    if not isinstance(value, str):
+        return None
     match = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)\.(\d+)(?:-(\d+))?", value or "")
     return tuple(int(part or 0) for part in match.groups()) if match else None
 
 
 def read_json(path, fallback=None):
     try:
-        return json.loads(path.read_text())
+        value = json.loads(path.read_text())
+        return value if isinstance(value, dict) else ({} if fallback is None else fallback)
     except (OSError, ValueError):
         return {} if fallback is None else fallback
 
@@ -43,7 +51,20 @@ def atomic_json(path, value):
     temporary.replace(path)
 
 
-def request_bytes(url, timeout=20):
+def timestamp(value):
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+def available_asset(asset):
+    return (isinstance(asset, dict) and isinstance(asset.get('name'), str) and
+            asset.get('state', 'uploaded') == 'uploaded' and
+            isinstance(asset.get('size', 1), int) and asset.get('size', 1) > 0)
+
+
+def request_bytes(url, timeout=20, limit=4 * 1024 * 1024):
     request = urllib.request.Request(
         url,
         headers={
@@ -53,7 +74,52 @@ def request_bytes(url, timeout=20):
         },
     )
     with urllib.request.urlopen(request, timeout=timeout) as response:
-        return response.read()
+        data = response.read(limit + 1)
+        if len(data) > limit:
+            raise ValueError('release metadata exceeds its size limit')
+        return data
+
+
+def download_package(url, target):
+    value = hashlib.sha256()
+    total = 0
+    with urllib.request.urlopen(url, timeout=120) as response, target.open('wb') as output:
+        os.chmod(target, 0o600)
+        while True:
+            block = response.read(1024 * 1024)
+            if not block:
+                break
+            total += len(block)
+            if total > 128 * 1024 * 1024:
+                raise ValueError('release package exceeds its size limit')
+            output.write(block)
+            value.update(block)
+        output.flush()
+        os.fsync(output.fileno())
+    return value.hexdigest()
+
+
+def package_version(name):
+    match = re.fullmatch(
+        r'fcitx5-wetypex(?:-legacy)?[-_](\d+\.\d+\.\d+\.\d+-\d+)'
+        r'(?:_(?:amd64|arm64)\.deb|\.(?:x86_64|aarch64)\.rpm|'
+        r'-(?:x86_64|aarch64)\.pkg\.tar\.zst)', name)
+    return version_tuple(match[1]) if match else None
+
+
+def retire_package(root, state, installed):
+    """Only remove the unchanged package recorded by our verified download."""
+    path = pathlib.Path(state.get('package', ''))
+    version = package_version(path.name)
+    if (path.parent != root or not version or version > installed or
+            path.is_symlink() or not path.is_file()):
+        return
+    value = hashlib.sha256()
+    with path.open('rb') as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b''):
+            value.update(block)
+    if value.hexdigest() == state.get('sha256'):
+        path.unlink()
 
 
 def linux_family():
@@ -75,11 +141,17 @@ def linux_family():
     return ""
 
 
-def select_asset(assets, family):
+def select_asset(assets, family, release):
+    architecture = platform.machine().lower()
+    if architecture not in ('x86_64', 'amd64', 'aarch64', 'arm64'):
+        return None
+    arm = architecture in ('aarch64', 'arm64')
+    native, deb = ('aarch64', 'arm64') if arm else ('x86_64', 'amd64')
+    exact = re.escape(release.lstrip('v'))
     patterns = {
-        "arch": re.compile(r"^fcitx5-wetypex-[^-]+-\d+-x86_64\.pkg\.tar\.zst$"),
-        "debian": re.compile(r"^fcitx5-wetypex_[^_]+_amd64\.deb$"),
-        "fedora": re.compile(r"^fcitx5-wetypex-[^-]+-\d+\.x86_64\.rpm$"),
+        "arch": re.compile(rf"^fcitx5-wetypex-{exact}-{native}\.pkg\.tar\.zst$"),
+        "debian": re.compile(rf"^fcitx5-wetypex_{exact}_{deb}\.deb$"),
+        "fedora": re.compile(rf"^fcitx5-wetypex-{exact}\.{native}\.rpm$"),
     }
     pattern = patterns.get(family)
     if family == "debian":
@@ -88,47 +160,213 @@ def select_asset(assets, family):
         except (OSError, ValueError, AttributeError):
             glibc = ()
         if glibc and glibc < (2, 35):
-            pattern = re.compile(r"^fcitx5-wetypex-legacy_[^_]+_amd64\.deb$")
+            pattern = re.compile(rf"^fcitx5-wetypex-legacy_{exact}_{deb}\.deb$")
     if not pattern:
         return None
     return next(
-        (asset for asset in assets if pattern.fullmatch(asset.get("name", ""))),
+        (asset for asset in assets if available_asset(asset) and pattern.fullmatch(asset['name'])),
         None,
     )
 
 
+def select_release(payload, family):
+    """Rebuilt historical tags and partial uploads must not hide a newer release."""
+    releases = [payload] if isinstance(payload, dict) else payload
+    if not isinstance(releases, list):
+        raise ValueError('release metadata is not a list or object')
+    candidates = []
+    for release in releases:
+        if not isinstance(release, dict) or release.get('draft') or release.get('prerelease'):
+            continue
+        version = version_tuple(release.get('tag_name', ''))
+        assets = release.get('assets', [])
+        if version and isinstance(assets, list) and select_asset(assets, family, release['tag_name']) and any(
+                available_asset(asset) and asset['name'] == 'SHA256SUMS' for asset in assets):
+            candidates.append((version, release))
+    if not candidates:
+        raise ValueError('no complete published release supports this distribution and architecture')
+    return max(candidates, key=lambda item: item[0])[1]
+
+
+def update_dialog(body, can_install):
+    """Return (shown, install); dismissal never authorizes installation."""
+    if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        return False, False
+    tools = ["zenity", "kdialog"]
+    if "kde" in os.environ.get("XDG_CURRENT_DESKTOP", "").lower():
+        tools.reverse()
+    for name in tools:
+        tool = shutil.which(name)
+        if not tool:
+            continue
+        if name == "zenity":
+            command = [tool, "--question" if can_install else "--info",
+                       "--title=WeTypeX 更新", "--no-markup", f"--text={body}"]
+            if can_install:
+                command += ["--ok-label=安装更新", "--cancel-label=稍后",
+                            "--default-cancel"]
+        else:
+            text = "<qt>" + html.escape(body).replace("\n", "<br/>") + "</qt>"
+            command = [tool, "--title", "WeTypeX 更新",
+                       "--yesno" if can_install else "--msgbox", text]
+            if can_install:
+                command += ["--yes-label", "安装更新", "--no-label", "稍后"]
+        try:
+            result = subprocess.run(command, stdin=subprocess.DEVNULL,
+                                    capture_output=True, timeout=PROMPT_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            return True, False
+        except OSError:
+            continue
+        # KDialog distinguishes closing the window (2) from choosing No (1).
+        if result.returncode in ((0, 1, 2) if name == "kdialog" else (0, 1)):
+            return True, can_install and result.returncode == 0
+    return False, False
+
+
 def notify_and_offer_install(package, version, family):
-    notify = shutil.which("notify-send")
-    if not notify:
-        return
-    command = [
-        notify,
-        "--app-name=WeTypeX",
-        "--icon=fcitx5-wetypex",
-        "--action=install=安装更新",
-        f"WeTypeX {version} 已下载",
-        f"已校验软件包：{package.name}",
-    ]
-    try:
-        selected = subprocess.run(command, capture_output=True, text=True).stdout.strip()
-    except OSError:
-        return
-    if selected != "install" or not shutil.which("pkexec"):
-        return
+    package = pathlib.Path(package).absolute()
     installers = {
-        "arch": ["pacman", "-U", "--noconfirm", str(package)],
-        "debian": ["apt-get", "install", "-y", str(package)],
-        "fedora": ["dnf", "install", "-y", str(package)],
+        "arch": ["pacman", "-U", "--noconfirm"],
+        "debian": ["apt-get", "install", "-y"],
+        "fedora": ["dnf", "install", "-y"],
     }
-    subprocess.Popen(["pkexec", *installers[family]], start_new_session=True)
+    installer = installers.get(family, [])
+    manager = shutil.which(installer[0]) if installer else None
+    pkexec = shutil.which("pkexec")
+    can_install = bool(manager and pkexec)
+    details = f"WeTypeX {version} 已下载。\n已校验软件包：{package}\n"
+    manual = details + "请用系统包管理器手动安装。"
+    body = details + "是否现在安装？" if can_install else manual
+    notify = shutil.which("notify-send")
+    actions = False
+    if notify and can_install:
+        try:
+            result = subprocess.run([notify, "--help"], capture_output=True,
+                                    timeout=3)
+            actions = result.returncode == 0 and b"--action" in (
+                result.stdout + result.stderr)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    command = [notify, "--app-name=WeTypeX", "--icon=fcitx5-wetypex",
+               f"--expire-time={PROMPT_TIMEOUT * 1000}"] if notify else []
+    message = [f"WeTypeX {version} 已下载", html.escape(body)]
+    shown, selected = False, False
+    if actions:
+        try:
+            result = subprocess.run(
+                command + ["--action=install=安装更新"] + message,
+                capture_output=True, text=True, timeout=PROMPT_TIMEOUT + 5,
+            )
+            shown = result.returncode == 0
+            selected = shown and result.stdout.strip() == "install"
+        except subprocess.TimeoutExpired:
+            # Action notifications wait for a response. Expiry means "later".
+            shown = True
+        except OSError:
+            pass
+    if not shown and can_install:
+        shown, selected = update_dialog(body, can_install)
+    if not shown and notify:
+        try:
+            result = subprocess.run(command + [message[0], html.escape(manual)],
+                                    capture_output=True,
+                                    timeout=10)
+            shown = result.returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    if not shown and not can_install:
+        shown, selected = update_dialog(body, can_install)
+    if selected:
+        try:
+            subprocess.Popen([pkexec, manager, *installer[1:], str(package)],
+                             stdin=subprocess.DEVNULL, start_new_session=True)
+        except OSError:
+            return False
+    if not shown:
+        print(manual, file=sys.stderr)
+    return shown
+
+
+def apt_update_candidate():
+    """Read the local APT index for the installed Debian variant."""
+    environment = dict(os.environ, LC_ALL='C')
+    if not all(shutil.which(tool) for tool in ('apt-cache', 'dpkg-query', 'dpkg')):
+        return None
+    for name in ('fcitx5-wetypex', 'fcitx5-wetypex-legacy'):
+        installed = subprocess.run(
+            ['dpkg-query', '-W', '-f=${Status}\t${Version}', name],
+            env=environment, capture_output=True, text=True, timeout=5)
+        status, _, version = installed.stdout.strip().partition('\t')
+        if installed.returncode or status != 'install ok installed' or not version:
+            continue
+        policy = subprocess.run(['apt-cache', 'policy', name], env=environment,
+                                capture_output=True, text=True, timeout=5)
+        if policy.returncode:
+            continue
+        for line in policy.stdout.splitlines():
+            key, _, candidate = line.strip().partition(':')
+            if key != 'Candidate':
+                continue
+            candidate = candidate.strip()
+            if not candidate or candidate == '(none)':
+                break
+            newer = subprocess.run(['dpkg', '--compare-versions', candidate, 'gt', version],
+                                   env=environment, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL, timeout=5)
+            if newer.returncode == 0:
+                return dict(status='available', source='apt', package=name,
+                            installed=version, version=candidate)
+            break
+    return None
+
+
+def check_only():
+    """Report the available adapter version without downloading or prompting."""
+    current = f'{CURRENT_VERSION}-{CURRENT_PACKAGE_RELEASE}'
+    family = linux_family()
+    if not PACKAGE_UPDATES or not family:
+        return dict(status='managed', installed=current)
+    if family == 'debian':
+        try:
+            candidate = apt_update_candidate()
+            if candidate:
+                return candidate
+        except (OSError, subprocess.SubprocessError):
+            # The GitHub download path also serves standalone .deb installs.
+            pass
+    try:
+        release = select_release(json.loads(request_bytes(RELEASE_API)), family)
+        tag = release['tag_name']
+        latest = version_tuple(tag)
+        installed = version_tuple(current)
+        if not latest or not installed:
+            raise ValueError('invalid release version')
+        return dict(status='available' if latest > installed else 'current',
+                    source='github', version=tag.lstrip('v'), installed=current)
+    except (OSError, ValueError, KeyError, TypeError):
+        return dict(status='error', installed=current)
 
 
 def main():
+    parser = argparse.ArgumentParser(
+        description='Check for compatible WeTypeX runtime and package updates.',
+        allow_abbrev=False,
+    )
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument('--check-only', action='store_true',
+                       help='report the current and available package versions without downloading')
+    modes.add_argument('--force', action='store_true',
+                       help='check immediately and offer to install any verified package update')
+    args = parser.parse_args()
+    if args.check_only:
+        print(json.dumps(check_only(), ensure_ascii=False))
+        return 0
     config_home = pathlib.Path(
         os.environ.get("XDG_CONFIG_HOME", pathlib.Path.home() / ".config")
     )
     config = read_json(config_home / "fcitx5/wetypex.json")
-    if not config.get("auto_update", True) and "--force" not in sys.argv:
+    if not config.get("auto_update", True) and not args.force:
         return 0
 
     cache_home = pathlib.Path(
@@ -146,27 +384,75 @@ def main():
         lock.close()
         return 0
     try:
-        return check_update(root)
+        check_runtime_update(root, args.force)
+        return check_update(root, args.force) if PACKAGE_UPDATES else 0
     finally:
         lock.close()
 
 
-def check_update(root):
+def check_runtime_update(update_root, force):
+    """Only prepare profiles shipped with this adapter; activation waits for idle."""
+    data = pathlib.Path(os.environ.get('XDG_DATA_HOME', pathlib.Path.home() / '.local/share'))
+    root = data / 'fcitx5-wetypex'
+    runtime = pathlib.Path(os.environ.get('WETYPE_RUNTIME_DIR', root / 'runtime'))
+    state_path = update_root / 'runtime-check.json'
+    now = int(time.time())
+    adapter = CURRENT_VERSION + '-' + CURRENT_PACKAGE_RELEASE
+    state = read_json(state_path)
+    if (not force and state.get('adapter') == adapter and
+            now < timestamp(state.get('next_check', 0))):
+        return
+    setup = '@CMAKE_INSTALL_FULL_BINDIR@/fcitx5-wetypex-setup'
+    try:
+        result = subprocess.run([setup, '--status'], capture_output=True, timeout=30, check=True)
+        status = json.loads(result.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        atomic_json(state_path, dict(adapter=adapter, next_check=now + RETRY_INTERVAL))
+        return
+    desired = status.get('default')
+    if (not status.get('update_available') or not desired or
+            read_json(root / 'runtime-policy.json').get('suppressed_default') == desired or
+            read_json(root / 'runtime-pending.json').get('version') == desired):
+        atomic_json(state_path, dict(adapter=adapter, next_check=now + CHECK_INTERVAL))
+        return
+    try:
+        result = subprocess.run([setup, '--update',
+                        '--download', '--accept-upstream-license', '--defer'],
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=900)
+        atomic_json(state_path, dict(adapter=adapter, next_check=now + (CHECK_INTERVAL if result.returncode == 0 else RETRY_INTERVAL)))
+    except (OSError, subprocess.TimeoutExpired):
+        atomic_json(state_path, dict(adapter=adapter, next_check=now + RETRY_INTERVAL))
+
+
+def check_update(root, force):
     state_path = root / "state.json"
     state = read_json(state_path)
+    interrupted = pathlib.Path(state.get('partial', ''))
+    if (interrupted.parent == root and interrupted.name.endswith('.part') and
+            package_version(interrupted.name[:-5]) and not interrupted.is_symlink()):
+        interrupted.unlink(missing_ok=True)
     now = int(time.time())
-    if "--force" not in sys.argv and now < int(state.get("next_check", 0)):
+    if not force and now < timestamp(state.get("next_check", 0)):
         return 0
     try:
-        release = json.loads(request_bytes(RELEASE_API))
+        family = linux_family()
+        release = select_release(json.loads(request_bytes(RELEASE_API)), family)
         version = version_tuple(release.get("tag_name", ""))
         current = version_tuple(f"{CURRENT_VERSION}-{CURRENT_PACKAGE_RELEASE}")
         if not version or not current:
             raise ValueError("invalid release version")
         if version <= current:
+            retire_package(root, state, current)
+            # A withdrawn/incomplete release may leave a newer verified cache.
+            # Keep its receipt so a later check can reuse or safely retire it.
+            retained = {key: state[key] for key in ('package', 'sha256', 'notified_sha256') if key in state}
+            if not pathlib.Path(state.get('package', '')).is_file():
+                retained = {}
             atomic_json(
                 state_path,
                 {
+                    **retained,
                     "checked_at": now,
                     "next_check": now + CHECK_INTERVAL,
                     "latest_version": release.get("tag_name", ""),
@@ -174,8 +460,7 @@ def check_update(root):
             )
             return 0
         assets = release.get("assets", [])
-        family = linux_family()
-        package_asset = select_asset(assets, family)
+        package_asset = select_asset(assets, family, release['tag_name'])
         checksums = next(
             (item for item in assets if item.get("name") == "SHA256SUMS"), None
         )
@@ -183,9 +468,8 @@ def check_update(root):
             raise ValueError("release has no package for this distribution")
         package = root / package_asset["name"]
         partial = package.with_suffix(package.suffix + ".part")
-        partial.write_bytes(request_bytes(package_asset["browser_download_url"], 120))
-        partial.chmod(0o600)
-        digest = hashlib.sha256(partial.read_bytes()).hexdigest()
+        state['partial'] = str(partial)
+        atomic_json(state_path, state)
         checksum_text = request_bytes(checksums["browser_download_url"]).decode()
         expected = None
         for line in checksum_text.splitlines():
@@ -196,39 +480,67 @@ def check_update(root):
             ):
                 expected = fields[0].lower()
                 break
-        if (
-            not expected
-            or not re.fullmatch(r"[0-9a-f]{64}", expected)
-            or digest != expected
-        ):
+        if not expected or not re.fullmatch(r"[0-9a-f]{64}", expected):
+            raise ValueError('release has no valid checksum for the selected package')
+        digest = None
+        if package.is_file() and not package.is_symlink():
+            value = hashlib.sha256()
+            with package.open('rb') as stream:
+                for block in iter(lambda: stream.read(1024 * 1024), b''):
+                    value.update(block)
+            if value.hexdigest() == expected:
+                digest = expected
+        downloaded = digest is None
+        if downloaded:
+            digest = download_package(package_asset["browser_download_url"], partial)
+        if digest != expected:
             partial.unlink(missing_ok=True)
             raise ValueError("release checksum mismatch")
-        partial.replace(package)
-        atomic_json(
-            state_path,
-            {
-                "checked_at": now,
-                "next_check": now + CHECK_INTERVAL,
-                "latest_version": release.get("tag_name", ""),
-                "package": str(package),
-                "sha256": digest,
-            },
-        )
-        if os.environ.get("WETYPE_UPDATE_NO_NOTIFY") != "1":
-            notify_and_offer_install(
+        if downloaded:
+            partial.replace(package)
+        elif partial.is_file() and not partial.is_symlink():
+            partial.unlink()
+        # Only remove the package named in our previous verified receipt.
+        if pathlib.Path(state.get('package', '')) != package:
+            retire_package(root, state, version)
+        receipt = {
+            "checked_at": now,
+            "next_check": now + CHECK_INTERVAL,
+            "latest_version": release.get("tag_name", ""),
+            "package": str(package),
+            "sha256": digest,
+        }
+        if state.get('notified_sha256') == digest:
+            receipt['notified_sha256'] = digest
+        # Keep the verified download even if the desktop cannot show a prompt.
+        atomic_json(state_path, receipt)
+        if (os.environ.get("WETYPE_UPDATE_NO_NOTIFY") != "1" and
+                (state.get('notified_sha256') != digest or force)):
+            shown = notify_and_offer_install(
                 package, release["tag_name"].lstrip("v"), family
             )
+            if shown:
+                receipt['notified_sha256'] = digest
+            else:
+                receipt.pop('notified_sha256', None)
+                receipt['next_check'] = int(time.time()) + RETRY_INTERVAL
+            atomic_json(state_path, receipt)
         return 0
     except (
         OSError,
         ValueError,
         KeyError,
+        TypeError,
         urllib.error.URLError,
         json.JSONDecodeError,
     ) as error:
+        partial = pathlib.Path(state.get('partial', ''))
+        if partial.parent == root and package_version(partial.name[:-5]) and partial.name.endswith('.part') and not partial.is_symlink():
+            partial.unlink(missing_ok=True)
         atomic_json(
             state_path,
             {
+                **state,
                 "checked_at": now,
                 "next_check": now + RETRY_INTERVAL,
                 "error": str(error)[:300],

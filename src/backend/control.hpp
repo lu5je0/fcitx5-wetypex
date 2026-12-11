@@ -5,13 +5,16 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <ctime>
 #include <deque>
+#include <fcntl.h>
 #include <map>
 #include <poll.h>
 #include <string>
 #include <sys/socket.h>
+#include <sys/eventfd.h>
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -22,6 +25,9 @@ class ServiceTransport {
     uint64_t active = 0;
   };
   int server_ = -1;
+  int directory_ = -1;
+  int wake_ = -1;
+  bool pendingUpdate_ = false;
   std::map<int, Peer> peers_;
   std::string input_;
   std::deque<std::pair<int, std::string>> ready_;
@@ -50,13 +56,18 @@ class ServiceTransport {
 
 public:
   ServiceTransport() {
+    wake_ = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     server_ = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    directory_ = open(workspace_root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     sockaddr_un address{};
     address.sun_family = AF_UNIX;
-    strcpy(address.sun_path, "/work/control.sock");
-    unlink(address.sun_path);
+    // Keep long Flatpak/private-home paths out of sockaddr_un's 108 bytes.
+    const auto path = "/proc/self/fd/" + std::to_string(directory_) + "/control.sock";
+    snprintf(address.sun_path, sizeof(address.sun_path), "%s", path.c_str());
+    if (directory_ >= 0)
+      unlinkat(directory_, "control.sock", 0);
     mode_t mask = umask(0077);
-    bool ok = server_ >= 0 &&
+    bool ok = server_ >= 0 && directory_ >= 0 &&
               bind(server_, (sockaddr *)&address, sizeof(address)) == 0 &&
               listen(server_, 4) == 0;
     umask(mask);
@@ -67,16 +78,36 @@ public:
     }
   }
   ~ServiceTransport() {
+    if (wake_ >= 0)
+      close(wake_);
     for (auto &[fd, p] : peers_)
       close(fd);
     if (server_ >= 0) {
       close(server_);
-      unlink("/work/control.sock");
+      unlinkat(directory_, "control.sock", 0);
+    }
+    if (directory_ >= 0)
+      close(directory_);
+  }
+  bool supportsUpdates() const { return wake_ >= 0; }
+  void notify() const {
+    if (wake_ < 0)
+      return;
+    const uint64_t value = 1;
+    while (write(wake_, &value, sizeof(value)) < 0 && errno == EINTR) {
     }
   }
   bool next(std::string &line, int &source) {
     while (ready_.empty()) {
+      if (pendingUpdate_) {
+        pendingUpdate_ = false;
+        source = -1;
+        line.clear();
+        return true;
+      }
       std::vector<pollfd> fds = {{STDIN_FILENO, POLLIN, 0}};
+      if (wake_ >= 0)
+        fds.push_back({wake_, POLLIN, 0});
       if (server_ >= 0)
         fds.push_back({server_, POLLIN, 0});
       for (auto &[fd, p] : peers_)
@@ -89,6 +120,15 @@ public:
         return false;
       }
       for (auto &f : fds) {
+        if (f.fd == wake_) {
+          if (f.revents & POLLIN) {
+            uint64_t value;
+            while (read(wake_, &value, sizeof(value)) < 0 && errno == EINTR) {
+            }
+            pendingUpdate_ = true;
+          }
+          continue;
+        }
         if (f.fd == server_) {
           if (f.revents & POLLIN) {
             int peer = accept4(server_, nullptr, nullptr,

@@ -1,0 +1,14 @@
+# Sourced by original-runtime consumers. FD 8 remains owned by the outer
+# launcher while bubblewrap closes the guest's inherited descriptors.
+runtime_data="${XDG_DATA_HOME:-$HOME/.local/share}/fcitx5-wetypex"
+mkdir -p "$runtime_data"
+while :; do
+  exec 8>"$runtime_data/runtime-use.lock"
+  flock -s 8
+  if [ ! -f "$runtime_data/runtime-transaction.json" ]; then
+    break
+  fi
+  exec 8>&-
+  "@CMAKE_INSTALL_FULL_BINDIR@/fcitx5-wetypex-setup" --activate-pending >/dev/null || exit 78
+  test ! -f "$runtime_data/runtime-transaction.json" || exit 78
+done

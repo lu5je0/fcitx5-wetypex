@@ -1,8 +1,0 @@
-[InputMethod]
-Name=WeTypeX
-Name[zh_CN]=WeTypeX
-Icon=@WETYPE_ICON@
-Label=中
-LangCode=zh_CN
-Addon=wetypex
-Configurable=True

@@ -4,6 +4,8 @@
 #include <QAbstractButton>
 #include <QBoxLayout>
 #include <QFrame>
+#include <QCursor>
+#include <QGuiApplication>
 #include <QFile>
 #include <QIcon>
 #include <QKeyEvent>
@@ -11,14 +13,22 @@
 #include <QMap>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QPen>
 #include <QPixmap>
+#include <QPointer>
 #include <QPushButton>
 #include <QScrollArea>
+#include <QScreen>
+#include <QStyle>
+#include <QResizeEvent>
+#include <QShowEvent>
+#include <QSizeGrip>
 #include <QStandardPaths>
 #include <QSvgRenderer>
 #include <QTabBar>
 #include <QToolButton>
 #include <QWidget>
+#include <QWindow>
 
 namespace original_ui {
 
@@ -112,9 +122,11 @@ protected:
 };
 
 class SourceIconButton final : public QAbstractButton {
-  QLabel *icon_;
+  QSvgRenderer renderer_;
 
-  static QPixmap renderSource(const QString &path) {
+  static QByteArray readSource(const QString &path) {
+    if (path.isEmpty())
+      return {};
     QFile file(path);
     if (!file.open(QIODevice::ReadOnly))
       return {};
@@ -129,24 +141,16 @@ class SourceIconButton final : public QAbstractButton {
         break;
       source.remove(begin, end - begin + 1);
     }
-    QSvgRenderer renderer(source);
-    QPixmap pixmap(46, 28);
-    pixmap.fill(Qt::transparent);
-    QPainter painter(&pixmap);
-    renderer.render(&painter, pixmap.rect());
-    return pixmap;
+    return source;
   }
 
 public:
   explicit SourceIconButton(const QString &path, QWidget *parent = nullptr)
-      : QAbstractButton(parent), icon_(new QLabel(this)) {
+      : QAbstractButton(parent), renderer_(readSource(path)) {
     setFixedSize(46, 28);
     setCursor(Qt::PointingHandCursor);
     setAccessibleName(QStringLiteral("关闭"));
     setToolTip(QStringLiteral("关闭"));
-    icon_->setGeometry(rect());
-    icon_->setPixmap(renderSource(path));
-    icon_->setAttribute(Qt::WA_TransparentForMouseEvents);
   }
 
 protected:
@@ -154,6 +158,18 @@ protected:
     QPainter painter(this);
     if (underMouse())
       painter.fillRect(rect(), QColor(0, 0, 0, 12));
+    if (renderer_.isValid()) {
+      // Paint at the widget's current size and device pixel ratio, including
+      // the smaller buttons in dialogs and moves between scaled screens.
+      renderer_.render(&painter, QRectF(rect()));
+    } else {
+      // First-run windows also need an icon before upstream assets exist.
+      painter.setRenderHint(QPainter::Antialiasing);
+      painter.setPen(QPen(QColor("#555555"), 1.5));
+      const QPointF center = QRectF(rect()).center();
+      painter.drawLine(center + QPointF(-5, -5), center + QPointF(5, 5));
+      painter.drawLine(center + QPointF(5, -5), center + QPointF(-5, 5));
+    }
   }
 #if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
   void enterEvent(QEnterEvent *event) override {
@@ -202,21 +218,102 @@ protected:
 
 class Window final : public QWidget {
   QPoint dragOffset_;
+  QSizeGrip *sizeGrip_ = nullptr;
+  QPointer<QAbstractButton> closeButton_;
+  bool firstShow_ = true;
+
+  void fitInitialScreen() {
+    auto *screen = windowHandle() ? windowHandle()->screen() : nullptr;
+    if (!screen)
+      screen = QGuiApplication::screenAt(QCursor::pos());
+    if (!screen)
+      screen = QGuiApplication::primaryScreen();
+    if (!screen)
+      return;
+    auto frame = frameGeometry().size() - size();
+    if (!windowFlags().testFlag(Qt::FramelessWindowHint))
+      frame.setHeight(qMax(frame.height(),
+                           style()->pixelMetric(QStyle::PM_TitleBarHeight)));
+    const auto available =
+        (screen->availableGeometry().size() - frame - QSize(24, 24))
+            .expandedTo(QSize(1, 1));
+    setMinimumSize(QSize(600, 450).boundedTo(available));
+    if (!isMaximized() && !isFullScreen())
+      resize(size().boundedTo(available));
+  }
+
+  void updateSizeGrip() {
+    sizeGrip_->resize(sizeGrip_->sizeHint());
+    sizeGrip_->move(width() - sizeGrip_->width(), height() - sizeGrip_->height());
+    sizeGrip_->setVisible(!isMaximized() && !isFullScreen());
+    sizeGrip_->raise();
+  }
 
 public:
+  void anchorCloseButton(QAbstractButton *button) {
+    closeButton_ = button;
+    button->parentWidget()->installEventFilter(this);
+    button->move(button->parentWidget()->width() - button->width(), 0);
+    button->raise();
+  }
   explicit Window(QWidget *parent = nullptr) : QWidget(parent) {
-    setWindowFlags(Qt::Window | Qt::FramelessWindowHint);
+    auto flags = Qt::Window | Qt::WindowMinMaxButtonsHint;
+#if QT_VERSION >= QT_VERSION_CHECK(5, 15, 0)
+    flags |= Qt::FramelessWindowHint;
+#endif
+    // Qt 5.12 has no public system-move/resize API for Wayland. Its native
+    // window frame supplies those operations, including maximize/restore.
+    setWindowFlags(flags);
     setAttribute(Qt::WA_TranslucentBackground);
-    setFixedSize(715, 569);
+    setMinimumSize(600, 450);
+    resize(900, 820);
+    sizeGrip_ = new QSizeGrip(this);
+    sizeGrip_->setStyleSheet("background:transparent;");
+    fitInitialScreen();
+  }
+  ~Window() override {
+    for (auto *process :
+         findChildren<QProcess *>(QString(), Qt::FindDirectChildrenOnly))
+      wetype::stopProcess(*process, this);
   }
 
 protected:
-  void mousePressEvent(QMouseEvent *event) override {
-    if (event->button() == Qt::LeftButton && wetype::mousePosition(event).y() < 58) {
-      dragOffset_ =
-          wetype::mouseGlobalPosition(event) - frameGeometry().topLeft();
-      event->accept();
+  bool eventFilter(QObject *object, QEvent *event) override {
+    if (closeButton_ && object == closeButton_->parentWidget() &&
+        event->type() == QEvent::Resize) {
+      closeButton_->move(closeButton_->parentWidget()->width() -
+                             closeButton_->width(),
+                         0);
+      closeButton_->raise();
     }
+    return QWidget::eventFilter(object, event);
+  }
+  void mouseDoubleClickEvent(QMouseEvent *event) override {
+    if (event->button() == Qt::LeftButton &&
+        wetype::mousePosition(event).y() < 58) {
+      dragOffset_ = {};
+      isMaximized() ? showNormal() : showMaximized();
+      event->accept();
+      return;
+    }
+    QWidget::mouseDoubleClickEvent(event);
+  }
+  void mousePressEvent(QMouseEvent *event) override {
+    if (event->button() != Qt::LeftButton ||
+        wetype::mousePosition(event).y() >= 58)
+      return;
+
+#if QT_VERSION >= QT_VERSION_CHECK(5, 15, 0)
+    dragOffset_ = {};
+    if (windowHandle() && windowHandle()->startSystemMove()) {
+      event->accept();
+      return;
+    }
+#endif
+
+    dragOffset_ =
+        wetype::mouseGlobalPosition(event) - frameGeometry().topLeft();
+    event->accept();
   }
   void mouseMoveEvent(QMouseEvent *event) override {
     if (event->buttons().testFlag(Qt::LeftButton) && !dragOffset_.isNull()) {
@@ -225,6 +322,27 @@ protected:
     }
   }
   void mouseReleaseEvent(QMouseEvent *) override { dragOffset_ = {}; }
+  void resizeEvent(QResizeEvent *event) override {
+    QWidget::resizeEvent(event);
+    if (sizeGrip_)
+      updateSizeGrip();
+  }
+  void showEvent(QShowEvent *event) override {
+    QWidget::showEvent(event);
+    if (firstShow_) {
+      firstShow_ = false;
+      fitInitialScreen();
+      if (auto *handle = windowHandle())
+        QObject::connect(handle, &QWindow::screenChanged, this,
+                         [this](QScreen *) { fitInitialScreen(); });
+    }
+    updateSizeGrip();
+  }
+  void changeEvent(QEvent *event) override {
+    QWidget::changeEvent(event);
+    if (event->type() == QEvent::WindowStateChange && sizeGrip_)
+      updateSizeGrip();
+  }
 };
 
 inline QFrame *card(QWidget *parent = nullptr) {
@@ -293,9 +411,8 @@ inline Page page(const QString &title, bool scroll = true) {
   area->setObjectName("pageScroll");
   area->setFrameShape(QFrame::NoFrame);
   area->setWidgetResizable(true);
-  area->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-  area->setVerticalScrollBarPolicy(scroll ? Qt::ScrollBarAsNeeded
-                                          : Qt::ScrollBarAlwaysOff);
+  area->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+  area->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
   area->setWidget(viewport);
   layout->addWidget(area, 1);
   return {widget, body, area};

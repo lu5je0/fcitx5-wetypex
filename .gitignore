@@ -1,8 +1,5 @@
 /build/
 /dist/
-/result
-/result-*
-/vendor/
 /.cache/
 __pycache__/
 *.py[cod]

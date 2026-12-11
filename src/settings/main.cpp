@@ -1,5 +1,8 @@
+#include "../common/appearance.hpp"
+#include "../common/punctuation_override.hpp"
 #include "../common/qt_helpers.hpp"
 #include "original_windows.hpp"
+#include <fcitxqtkeysequencewidget.h>
 
 #include <QApplication>
 #include <QButtonGroup>
@@ -14,6 +17,7 @@
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
+#include <QFormLayout>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -24,6 +28,8 @@
 #include <QMovie>
 #include <QPlainTextEdit>
 #include <QProcess>
+#include <QProcessEnvironment>
+#include <QProgressBar>
 #include <QPushButton>
 #include <QRadioButton>
 #include <QRegularExpression>
@@ -31,11 +37,14 @@
 #include <QScrollArea>
 #include <QSignalBlocker>
 #include <QSlider>
+#include <QSpinBox>
 #include <QStackedWidget>
 #include <QTimer>
 #include <QUrl>
 #include <algorithm>
 #include <functional>
+#include <fcntl.h>
+#include <unistd.h>
 #include <tuple>
 
 using namespace original_ui;
@@ -57,6 +66,14 @@ static QJsonObject readJsonObject(const QString &path) {
   if (!file.open(QIODevice::ReadOnly))
     return {};
   return QJsonDocument::fromJson(file.readAll()).object();
+}
+static QString processStartTicks(int pid) {
+  QFile file("/proc/" + QString::number(pid) + "/stat");
+  if (!file.open(QIODevice::ReadOnly))
+    return {};
+  const auto stat = file.readAll();
+  const auto fields = stat.mid(stat.lastIndexOf(')') + 2).split(' ');
+  return fields.size() > 19 ? QString::fromLatin1(fields[19]) : QString();
 }
 static void runAccount(QWidget *owner, const QStringList &arguments,
                        std::function<void(int, const QJsonObject &)> done) {
@@ -82,6 +99,12 @@ static bool writeFile(const QString &name, const QByteArray &bytes) {
 }
 static bool writeSetting(const QString &key, const QJsonValue &value) {
   auto settings = readSettings();
+  if ((key == "page_size" || key == "vertical" ||
+       key == "candidate_label_style" || key == "preedit_position" ||
+       key == "candidate_size" || key == "theme_mode" ||
+       key == "chinese_punctuation" || key == "remember_punctuation") &&
+      settings.value(key) == value)
+    return true;
   settings[key] = value;
   if (!writeFile(configDir() + "/wetypex.json",
                  QJsonDocument(settings).toJson()))
@@ -91,13 +114,78 @@ static bool writeSetting(const QString &key, const QJsonValue &value) {
   controller.asyncCall("ReloadAddonConfig", "wetypex");
   return true;
 }
+static void editPunctuationMappings(QWidget *owner) {
+  QDialog dialog(owner);
+  dialog.setWindowTitle("自定义中文标点");
+  dialog.resize(380, 425);
+  auto *layout = new QVBoxLayout(&dialog);
+  layout->addWidget(new QLabel("每个按键填写一个字符。留空使用默认。"));
+  auto *scroll = new QScrollArea;
+  auto *entries = new QWidget;
+  auto *form = new QFormLayout(entries);
+  const auto current = readSettings().value("punctuation_overrides").toObject();
+  QMap<QString, QLineEdit *> fields;
+  for (uint32_t key = 0x21; key <= 0x7e; ++key) {
+    if (!wetype::isPunctuationOverrideKey(key))
+      continue;
+    const QString symbol(QChar(static_cast<ushort>(key)));
+    auto *field = new QLineEdit(current.value(symbol).toString());
+    field->setAccessibleName(symbol);
+    field->setPlaceholderText("默认");
+    form->addRow(symbol, field);
+    fields.insert(symbol, field);
+  }
+  scroll->setWidget(entries);
+  scroll->setWidgetResizable(true);
+  layout->addWidget(scroll);
+  auto *buttons = new QHBoxLayout;
+  buttons->addStretch();
+  auto *cancel = new QPushButton("取消");
+  auto *save = greenButton("保存");
+  buttons->addWidget(cancel);
+  buttons->addWidget(save);
+  layout->addLayout(buttons);
+  QObject::connect(cancel, &QPushButton::clicked, &dialog, &QDialog::reject);
+  QObject::connect(save, &QPushButton::clicked, &dialog, [&] {
+    QJsonObject mappings;
+    for (auto it = fields.cbegin(); it != fields.cend(); ++it) {
+      const auto text = it.value()->text();
+      if (text.isEmpty())
+        continue;
+      const auto scalars = text.toUcs4();
+      if (scalars.size() != 1 ||
+          !wetype::isPunctuationOverrideValue(scalars.front())) {
+        QMessageBox::warning(&dialog, "自定义中文标点",
+                             QString("按键 %1 需要一个可见字符。").arg(it.key()));
+        it.value()->setFocus();
+        scroll->ensureWidgetVisible(it.value());
+        return;
+      }
+      mappings.insert(it.key(), text);
+    }
+    if (!writeSetting("punctuation_overrides", mappings)) {
+      QMessageBox::warning(&dialog, "自定义中文标点", "无法保存标点设置。");
+      return;
+    }
+    dialog.accept();
+  });
+  dialog.exec();
+}
 static QJsonObject engineControl(const QJsonObject &request,
                                  QString *error = nullptr) {
   QLocalSocket socket;
-  socket.connectToServer(
+  const QString stateDirectory =
       QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation) +
-      "/fcitx5-wetypex/state/control.sock");
-  if (!socket.waitForConnected(1500)) {
+      "/fcitx5-wetypex/state";
+  const int directory = open(QFile::encodeName(stateDirectory).constData(),
+                             O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  socket.connectToServer(directory >= 0
+      ? QStringLiteral("/proc/self/fd/%1/control.sock").arg(directory)
+      : stateDirectory + QStringLiteral("/control.sock"));
+  const bool connected = socket.waitForConnected(1500);
+  if (directory >= 0)
+    close(directory);
+  if (!connected) {
     // The official settings app can edit common phrases even before its input
     // service is active. Use the same engine protocol in a short-lived process
     // when the resident Fcitx addon has no control socket yet.
@@ -235,7 +323,9 @@ static QMap<QString, QString> readAppearance() {
   if (!file.open(QIODevice::ReadOnly))
     return result;
   for (const auto &line : QString::fromUtf8(file.readAll()).split('\n')) {
-    if (line.startsWith('#'))
+    if (line.trimmed().startsWith('['))
+      break;
+    if (line.trimmed().startsWith('#') || line.trimmed().startsWith(';'))
       continue;
     int equals = line.indexOf('=');
     if (equals <= 0)
@@ -246,14 +336,6 @@ static QMap<QString, QString> readAppearance() {
     result[line.left(equals).trimmed()] = value;
   }
   return result;
-}
-static void setIni(QString &text, const QString &key, const QString &value) {
-  QRegularExpression expression("^" + QRegularExpression::escape(key) + "=.*$",
-                                QRegularExpression::MultilineOption);
-  if (text.contains(expression))
-    text.replace(expression, key + "=" + value);
-  else
-    text += key + "=" + value + "\n";
 }
 static QFrame *rowsCard(const QList<QWidget *> &rows) {
   auto *frame = card();
@@ -304,6 +386,7 @@ static QWidget *iconRow(const QString &icon, const QString &title,
   if (!subtitle.isEmpty()) {
     auto *detail = new QLabel(subtitle);
     detail->setObjectName("rowSubtitle");
+    detail->setWordWrap(true);
     labels->addWidget(detail);
   }
   labels->addStretch();
@@ -331,6 +414,7 @@ class PairingOverlay final : public QWidget {
   QLabel *subtitle_ = nullptr;
   QLabel *message_ = nullptr;
   QLabel *digits_[6]{};
+  QFrame *dialog_ = nullptr;
   QString code_;
   Stage stage_ = Stage::Code;
   int transientFailures_ = 0;
@@ -412,13 +496,19 @@ class PairingOverlay final : public QWidget {
   }
 
 public:
+  ~PairingOverlay() override {
+    poll_.stop();
+    wetype::stopProcess(process_, this);
+  }
+
   explicit PairingOverlay(QWidget *parent) : QWidget(parent), process_(this) {
     setGeometry(parent->rect());
+    parent->installEventFilter(this);
     setObjectName("pairingOverlay");
     setStyleSheet("QWidget#pairingOverlay{background:rgba(0,0,0,72);}");
-    auto *dialog = new QFrame(this);
+    auto *dialog = dialog_ = new QFrame(this);
     dialog->setObjectName("pairingDialog");
-    dialog->setGeometry(149, 144, 420, 280);
+    dialog->setGeometry((width() - 420) / 2, (height() - 280) / 2, 420, 280);
     dialog->setStyleSheet(
         "QFrame#pairingDialog{background:white;border:0;border-radius:12px;}"
         "QLabel{background:transparent;}"
@@ -475,6 +565,17 @@ public:
   }
 
 protected:
+  bool eventFilter(QObject *object, QEvent *event) override {
+    if (object == parentWidget() && event->type() == QEvent::Resize)
+      setGeometry(parentWidget()->rect());
+    return QWidget::eventFilter(object, event);
+  }
+  void resizeEvent(QResizeEvent *event) override {
+    QWidget::resizeEvent(event);
+    if (dialog_)
+      dialog_->move((width() - dialog_->width()) / 2,
+                    (height() - dialog_->height()) / 2);
+  }
   void keyPressEvent(QKeyEvent *event) override {
     if (event->key() == Qt::Key_Escape) {
       deleteLater();
@@ -530,31 +631,416 @@ static QWidget *shortcutRow(const QString &title, bool checked,
                      [setting](bool value) { writeSetting(setting, value); });
   return container;
 }
-static void applyClassicTheme(int mode, int size, QLabel *status) {
+static QStringList configuredKeyCaps(const QString &setting, const char *fallback) {
+  const auto value = readSettings().value(setting).toString(QString::fromLatin1(fallback));
+  QStringList caps;
+  for (const auto &key : fcitx::Key::keyListFromString(value.toStdString())) {
+    if (!caps.isEmpty())
+      caps << "backslash-icon";
+    const auto normalized = key.normalize();
+    if (normalized == fcitx::Key("Shift+space").normalize()) {
+      caps << "Shift" << "空格";
+    } else {
+      const fcitx::KeyList single{normalized};
+      auto text = QString::fromStdString(fcitx::Key::keyListToString(
+          single, fcitx::KeyStringFormat::Localized));
+      if (normalized.sym() == fcitx::Key("space").sym())
+        text.replace("Space", "空格", Qt::CaseInsensitive);
+      caps << text;
+    }
+  }
+  if (caps.isEmpty())
+    caps << "未绑定";
+  return caps;
+}
+static QList<fcitx::Key> voiceShortcutKeys(const QString &setting,
+                                         const char *fallback) {
+  const auto settings = readSettings();
+  const auto value = settings.contains(setting) ? settings.value(setting).toString()
+                                                 : QString::fromLatin1(fallback);
+  QList<fcitx::Key> keys;
+  for (const auto &key : fcitx::Key::keyListFromString(value.toStdString()))
+    keys.append(key.normalize());
+  return keys;
+}
+class VoiceShortcutLayout final : public QWidget {
+  QBoxLayout *layout_;
+  QWidget *bindings_;
+  bool narrow_ = false;
+
+public:
+  VoiceShortcutLayout(const QString &title, const QString &subtitle,
+                      QAbstractButton *check, QWidget *bindings)
+      : bindings_(bindings) {
+    layout_ = new QBoxLayout(QBoxLayout::LeftToRight, this);
+    layout_->setContentsMargins(15, 6, 15, 6);
+    layout_->setSpacing(8);
+    auto *labels = new QWidget;
+    auto *left = new QHBoxLayout(labels);
+    left->setContentsMargins(0, 0, 0, 0);
+    left->setSpacing(8);
+    left->addWidget(check);
+    auto *text = new QVBoxLayout;
+    text->setContentsMargins(0, 0, 0, 0);
+    text->setSpacing(2);
+    text->addStretch();
+    auto *heading = new QLabel(title);
+    heading->setObjectName("rowTitle");
+    text->addWidget(heading);
+    auto *detail = new QLabel(subtitle);
+    detail->setObjectName("rowSubtitle");
+    detail->setWordWrap(true);
+    text->addWidget(detail);
+    text->addStretch();
+    left->addLayout(text, 1);
+    layout_->addWidget(labels, 1);
+    layout_->addWidget(bindings, 0, Qt::AlignVCenter);
+    setMinimumHeight(74);
+    setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Minimum);
+  }
+
+protected:
+  void resizeEvent(QResizeEvent *event) override {
+    QWidget::resizeEvent(event);
+    const bool narrow = width() < (narrow_ ? 636 : 620);
+    if (narrow != narrow_) {
+      narrow_ = narrow;
+      layout_->setDirection(narrow ? QBoxLayout::TopToBottom : QBoxLayout::LeftToRight);
+      layout_->setAlignment(bindings_, narrow ? Qt::AlignRight : Qt::AlignVCenter);
+      setMinimumHeight(narrow ? 112 : 74);
+    }
+  }
+};
+static QWidget *voiceShortcutRow(const QString &title, const QString &subtitle,
+                                 const QString &enabledSetting,
+                                 const QString &keySetting,
+                                 const char *fallback) {
+  auto *editor = new fcitx::FcitxQtKeySequenceWidget;
+  editor->setObjectName("voice-key-" + keySetting);
+  editor->setModifierOnlyAllowed(true);
+  editor->setModifierlessAllowed(true);
+  editor->setMultiKeyShortcutsAllowed(false);
+  editor->setClearButtonShown(true);
+  editor->setMinimumWidth(160);
+  editor->setMaximumWidth(320);
+  editor->setToolTip("点击录入快捷键，支持右 Alt 等单独修饰键；Esc 取消录入");
+  editor->setKeySequence(voiceShortcutKeys(keySetting, fallback));
+  for (auto *clear : editor->findChildren<QToolButton *>()) {
+    clear->setIcon(QIcon());
+    clear->setText("清空");
+    clear->setToolButtonStyle(Qt::ToolButtonTextOnly);
+    clear->setFixedWidth(44);
+    clear->setStyleSheet("QToolButton{background:#f1f1f1;color:#606266;border:1px solid #d9d9d9;"
+                        "border-radius:4px;min-height:26px;font-size:12px;padding:0 4px;}");
+  }
+  auto *defaults = new QPushButton("默认");
+  defaults->setMinimumWidth(60);
+  defaults->setToolTip("恢复原版默认快捷键");
+  auto *bindings = new QWidget;
+  auto *bindingLayout = new QHBoxLayout(bindings);
+  bindingLayout->setContentsMargins(0, 0, 0, 0);
+  bindingLayout->setSpacing(4);
+  bindingLayout->addWidget(editor);
+  bindingLayout->addWidget(defaults);
+  auto *check = new Check;
+  auto *container = new VoiceShortcutLayout(title, subtitle, check, bindings);
+  check->setObjectName("voice-toggle-" + enabledSetting);
+  check->setChecked(wetype::settingBool(readSettings().value(enabledSetting), true));
+  QObject::connect(check, &QAbstractButton::toggled, check,
+      [check, enabledSetting](bool enabled) {
+        const bool saved = writeSetting(enabledSetting, enabled);
+        for (auto *other : check->window()->findChildren<QAbstractButton *>(check->objectName())) {
+          QSignalBlocker block(other);
+          other->setChecked(saved ? enabled : !enabled);
+        }
+        if (!saved)
+          QMessageBox::warning(check->window(), "无法保存快捷键", "请检查输入法配置文件的写入权限。");
+      });
+  QObject::connect(defaults, &QPushButton::clicked, editor, [editor, fallback] {
+    QList<fcitx::Key> keys;
+    for (const auto &key : fcitx::Key::keyListFromString(fallback))
+      keys.append(key.normalize());
+    editor->setKeySequence(keys);
+  });
+  QObject::connect(editor, &fcitx::FcitxQtKeySequenceWidget::keySequenceChanged,
+      editor, [editor, keySetting, fallback](const QList<fcitx::Key> &keys) {
+        fcitx::KeyList normalized;
+        for (const auto &key : keys)
+          normalized.push_back(key.normalize());
+        const auto previous = voiceShortcutKeys(keySetting, fallback);
+        const bool saved = writeSetting(keySetting, QString::fromStdString(
+            fcitx::Key::keyListToString(normalized)));
+        for (auto *other : editor->window()->findChildren<fcitx::FcitxQtKeySequenceWidget *>(editor->objectName())) {
+          if (saved && other == editor)
+            continue;
+          QSignalBlocker block(other);
+          other->setKeySequence(saved ? keys : previous);
+        }
+        if (!saved)
+          QMessageBox::warning(editor->window(), "无法保存快捷键", "请检查输入法配置文件的写入权限。");
+      });
+  return container;
+}
+class OfflineVoiceModelPanel final : public QFrame {
+  QProcess *operation_ = new QProcess(this);
+  QProcess *probe_ = new QProcess(this);
+  QLabel *status_ = new QLabel("正在检查离线模型…", this);
+  QPushButton *download_ = greenButton("下载模型");
+  QPushButton *remove_ = new QPushButton("删除模型", this);
+  QProgressBar *progress_ = new QProgressBar(this);
+  QByteArray pending_;
+  QString error_;
+  QComboBox *models_ = new QComboBox(this);
+  QLabel *description_ = new QLabel(this);
+  QString downloadDetails_;
+  QString selectedModel_;
+  bool ready_ = false;
+  bool cancelled_ = false;
+  bool acceptedDownload_ = false;
+  bool resumable_ = false;
+
+  bool message(const QString &title, const QString &text, const QString &action,
+               bool question = true) {
+    QDialog dialog(window(), Qt::Dialog | Qt::FramelessWindowHint);
+    dialog.setWindowTitle(title);
+    dialog.setObjectName("windowSurface");
+    auto *layout = new QVBoxLayout(&dialog);
+    layout->setContentsMargins(22, 16, 22, 20);
+    layout->setSpacing(16);
+    auto *heading = new QHBoxLayout;
+    auto *label = new QLabel(title);
+    label->setObjectName("pageHeading");
+    heading->addWidget(label, 1);
+    auto *close = new SourceIconButton(asset("icon_windows_close_btn"));
+    close->setFixedSize(26, 26);
+    heading->addWidget(close);
+    QObject::connect(close, &QAbstractButton::clicked, &dialog, &QDialog::reject);
+    layout->addLayout(heading);
+    auto *body = new QLabel(text);
+    body->setWordWrap(true);
+    layout->addWidget(body);
+    auto *buttons = new QHBoxLayout;
+    buttons->addStretch();
+    if (question) {
+      auto *cancel = new QPushButton("取消");
+      cancel->setDefault(true);
+      cancel->setFocus();
+      buttons->addWidget(cancel);
+      QObject::connect(cancel, &QPushButton::clicked, &dialog, &QDialog::reject);
+    }
+    auto *confirm = greenButton(action);
+    confirm->setAutoDefault(true);
+    confirm->setDefault(!question);
+    buttons->addWidget(confirm);
+    QObject::connect(confirm, &QPushButton::clicked, &dialog, &QDialog::accept);
+    layout->addLayout(buttons);
+    const auto *screen = window()->windowHandle() ? window()->windowHandle()->screen() : QGuiApplication::primaryScreen();
+    dialog.setFixedWidth(screen ? qMin(460, qMax(240, screen->availableGeometry().width() - 24)) : 460);
+    dialog.adjustSize();
+    return dialog.exec() == QDialog::Accepted;
+  }
+
+  void refresh() {
+    if (operation_->state() == QProcess::NotRunning && probe_->state() == QProcess::NotRunning) {
+      probe_->setProperty("model", models_->currentData());
+      probe_->start(QStringLiteral(WETYPE_VOICE_TOOL), {"model", "status", "--model", models_->currentData().toString()});
+    }
+  }
+  void stop() {
+    cancelled_ = true;
+    operation_->terminate();
+    QTimer::singleShot(2500, operation_, [process = operation_] {
+      if (process->state() != QProcess::NotRunning)
+        process->kill();
+    });
+  }
+  void run(const QString &action) {
+    error_.clear(); pending_.clear(); cancelled_ = false;
+    progress_->setValue(0); progress_->setVisible(action == "install");
+    download_->setText("取消下载"); remove_->setEnabled(false);
+    status_->setText(action == "install" ? "正在连接下载，可取消后继续" : action == "verify" ? "正在校验离线模型…" : "正在删除离线模型…");
+    models_->setEnabled(false);
+    QStringList args{"model", action, "--model", models_->currentData().toString()};
+    if (action == "install")
+      args << "--accept-upstream-license";
+    operation_->start(QStringLiteral(WETYPE_VOICE_TOOL), args);
+  }
+
+public:
+  OfflineVoiceModelPanel() {
+    setObjectName("card");
+    auto *layout = new QVBoxLayout(this);
+    layout->setContentsMargins(15, 12, 15, 12);
+    auto *title = new QLabel("离线语音模型"); title->setObjectName("rowTitle");
+    layout->addWidget(title);
+    models_->setObjectName("local-voice-model-selector");
+    models_->addItem("微信输入法官方模型", "wetype");
+    models_->addItem("X-ASR · 中英实时识别", "xasr");
+    models_->addItem("Qwen3-ASR 0.6B · INT8", "qwen3");
+    models_->addItem("FireRedASR2 CTC · INT8", "firered");
+    models_->addItem("Fun-ASR-Nano · INT8", "funasr");
+    models_->setCurrentIndex(qMax(0, models_->findData(readSettings().value("local_voice_model").toString("wetype"))));
+    selectedModel_ = models_->currentData().toString();
+    layout->addWidget(models_);
+    description_->setObjectName("rowSubtitle"); description_->setWordWrap(true);
+    description_->setText("录音在本机识别，不上传；下载后可在单机模式使用。");
+    layout->addWidget(description_);
+    QObject::connect(models_, qOverload<int>(&QComboBox::currentIndexChanged), this, [this] {
+      if (!writeSetting("local_voice_model", models_->currentData().toString())) {
+        QSignalBlocker block(models_);
+        models_->setCurrentIndex(models_->findData(selectedModel_));
+        message("无法切换模型", "请检查输入法配置文件的写入权限。", "知道了", false);
+        return;
+      }
+      selectedModel_ = models_->currentData().toString();
+      if (probe_->state() != QProcess::NotRunning) probe_->kill();
+      acceptedDownload_ = resumable_ = ready_ = false;
+      download_->setEnabled(false); remove_->setEnabled(false);
+      status_->setText("正在检查所选模型…");
+      refresh();
+    });
+    auto *actions = new QHBoxLayout;
+    status_->setObjectName("rowSubtitle"); status_->setWordWrap(true);
+    actions->addWidget(status_, 1);
+    actions->addWidget(remove_); actions->addWidget(download_);
+    download_->setObjectName("local-voice-model-download");
+    remove_->setObjectName("local-voice-model-remove");
+    remove_->setEnabled(false);
+    download_->setEnabled(false);
+    layout->addLayout(actions);
+    progress_->setTextVisible(false); progress_->setFixedHeight(4);
+    progress_->setStyleSheet("QProgressBar{border:0;background:#eee}QProgressBar::chunk{background:#13b77a}");
+    progress_->setVisible(false); layout->addWidget(progress_);
+    QObject::connect(download_, &QPushButton::clicked, this, [this] {
+      if (operation_->state() != QProcess::NotRunning) { stop(); return; }
+      if (ready_) { run("verify"); return; }
+      if (acceptedDownload_ || resumable_) { run("install"); return; }
+      if (message("下载离线语音模型",
+          downloadDetails_, "下载")) {
+        acceptedDownload_ = true; run("install");
+      }
+    });
+    QObject::connect(remove_, &QPushButton::clicked, this, [this] {
+      if (message("删除离线语音模型",
+          "将删除离线模型和未完成的下载缓存，语音设置和原版在线识别会保留。", "删除"))
+        run("remove");
+    });
+    QObject::connect(operation_, &QProcess::readyReadStandardOutput, this, [this] {
+      pending_ += operation_->readAllStandardOutput();
+      while (pending_.contains('\n')) {
+        auto index = pending_.indexOf('\n');
+        const auto value = QJsonDocument::fromJson(pending_.left(index)).object();
+        pending_.remove(0, index + 1);
+        if (value.contains("error")) error_ = value.value("error").toString();
+        if (value.value("state").toString() == "downloading") {
+          const auto total = value.value("total").toDouble();
+          const int percent = total > 0 ? qBound(0, int(100 * value.value("received").toDouble() / total), 100) : 0;
+          progress_->setValue(percent); status_->setText(QString("正在下载 · %1%").arg(percent));
+        } else if (value.value("state").toString() == "verifying") {
+          status_->setText("正在校验并准备模型…");
+        }
+      }
+      if (pending_.size() > 65536) pending_.clear();
+    });
+    QObject::connect(operation_, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this,
+        [this](int code, QProcess::ExitStatus) {
+          progress_->setVisible(false); remove_->setEnabled(false); models_->setEnabled(true);
+          if (code && !cancelled_)
+            message("离线模型未准备好", error_.isEmpty() ? "操作未完成，请检查网络、可用空间或离线模型使用状态后重试。" : error_, "知道了", false);
+          refresh();
+        });
+    QObject::connect(operation_, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
+      if (error == QProcess::FailedToStart) {
+        models_->setEnabled(true);
+        progress_->setVisible(false); status_->setText("无法启动语音组件，请重新安装 WeTypeX");
+        download_->setText("重试"); remove_->setEnabled(false);
+      }
+    });
+    QObject::connect(probe_, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this,
+        [this](int code, QProcess::ExitStatus) {
+          if (operation_->state() != QProcess::NotRunning) return;
+          const auto value = QJsonDocument::fromJson(probe_->readAllStandardOutput()).object();
+          if (probe_->property("model") != models_->currentData()) { refresh(); return; }
+          ready_ = !code && value.value("ready").toBool();
+          const bool supported = !code && value.value("supported").toBool();
+          resumable_ = value.value("downloaded_bytes").toDouble() > 0;
+          const bool present = value.value("present").toBool();
+          download_->setEnabled(supported); download_->setText(ready_ ? "校验模型" : resumable_ ? "继续下载" : present ? "修复模型" : "下载模型");
+          remove_->setText(present ? "删除模型" : "清除下载");
+          remove_->setEnabled(value.value("removable").toBool());
+          const auto mb = [](double bytes) { return QString::number(bytes / 1000000., 'f', 0) + " MB"; };
+          const auto size = mb(value.value("size").toDouble());
+          const auto installed = mb(value.value("model_bytes").toDouble());
+          const auto runtime = value.value("runtime_size").toDouble();
+          description_->setText(value.value("description").toString() + " 录音不上传，可在单机模式使用。");
+          downloadDetails_ = QString("模型下载约 %1，安装后约 %2。许可：%3。来源：%4。")
+              .arg(size, installed, value.value("license").toString(), value.value("source").toString());
+          if (runtime > 0)
+            downloadDetails_ += QString("首次另需下载约 %1 共享运行组件，其他可选模型会复用。").arg(mb(runtime));
+          status_->setText(!supported ? "当前平台或安装缺少离线组件，请检查安装" :
+                           ready_ ? "已下载 · 约 " + installed :
+                           resumable_ ? "下载未完成，可继续下载" : present ? "模型需要修复，可重新下载" : "未下载 · 约 " + size);
+        });
+    QObject::connect(probe_, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
+      if (error == QProcess::FailedToStart) {
+        status_->setText("无法启动语音组件，请重新安装 WeTypeX"); download_->setEnabled(false); remove_->setEnabled(false);
+      }
+    });
+    auto *timer = new QTimer(this); timer->setInterval(3000);
+    QObject::connect(timer, &QTimer::timeout, this, [this] { if (isVisible()) refresh(); });
+    timer->start();
+    QObject::connect(qApp, &QCoreApplication::aboutToQuit, this, [this] {
+      if (probe_->state() != QProcess::NotRunning) { probe_->kill(); probe_->waitForFinished(300); }
+      if (operation_->state() != QProcess::NotRunning) {
+        stop();
+        if (!operation_->waitForFinished(700)) operation_->kill();
+      }
+    });
+  }
+  QComboBox *modelSelector() const { return models_; }
+  void setLocal(bool value) {
+    if (!value && operation_->state() != QProcess::NotRunning) stop();
+    setVisible(value);
+    if (value) refresh();
+  }
+};
+static bool applyClassicTheme(int mode, std::optional<int> size,
+                              bool themeChanged, QLabel *status) {
   QString path = configDir() + "/conf/classicui.conf";
   QString backup = configDir() + "/wetype-appearance-backup.json";
   QFile file(path);
   QString text;
-  if (file.open(QIODevice::ReadOnly))
+  if (file.open(QIODevice::ReadOnly)) {
     text = QString::fromUtf8(file.readAll());
+  } else if (file.exists()) {
+    status->setText("无法读取外观配置，未更改字体");
+    return false;
+  }
   if (!QFile::exists(backup)) {
     QJsonObject object;
     object["existed"] = QFile::exists(path);
     object["content"] = text;
     if (!writeFile(backup, QJsonDocument(object).toJson())) {
       status->setText("无法备份原主题，未更改配置");
-      return;
+      return false;
     }
   }
-  setIni(text, "Theme", mode == 2 ? "wetypex-dark" : "wetypex-light");
-  setIni(text, "DarkTheme", "wetypex-dark");
-  setIni(text, "UseDarkTheme", mode == 0 ? "True" : "False");
-  setIni(text, "UseAccentColor", "False");
-  setIni(text, "PreferTextIcon", "False");
-  setIni(text, "Font", "Noto Sans CJK SC " + QString::number(size));
+  std::map<std::string, std::string> values;
+  if (themeChanged) {
+    values = {{"Theme", mode == 2 ? "wetypex-dark" : "wetypex-light"},
+              {"DarkTheme", "wetypex-dark"},
+              {"UseDarkTheme", mode == 0 ? "True" : "False"},
+              {"UseAccentColor", "False"},
+              {"PreferTextIcon", "False"}};
+  }
+  if (size)
+    values["Font"] = wetype::candidateFontWithSize(
+        wetype::classicUiValue(text.toStdString(), "Font").value_or(""), *size);
+  text = QString::fromStdString(
+      wetype::updateClassicUi(text.toStdString(), values));
   if (!writeFile(path, text.toUtf8())) {
     status->setText("保存外观失败");
-    return;
+    return false;
   }
   QDBusInterface controller("org.fcitx.Fcitx5", "/controller",
                             "org.fcitx.Fcitx.Controller1");
@@ -562,6 +1048,7 @@ static void applyClassicTheme(int mode, int size, QLabel *status) {
   status->setText(reply.type() == QDBusMessage::ErrorMessage
                       ? "配置已保存，Fcitx5 下次启动时生效"
                       : "外观已应用");
+  return true;
 }
 
 using ToggleSpec = std::tuple<QString, QString, bool>;
@@ -643,6 +1130,7 @@ static void runLanguageDialog(QWidget *owner) {
 
 int main(int argc, char **argv) {
   qunsetenv("WAYLAND_SOCKET");
+  wetype::initializeHighDpi();
   QApplication app(argc, argv);
   app.setApplicationName("fcitx5-wetypex-settings");
   app.setDesktopFileName("fcitx5-wetypex-settings");
@@ -675,6 +1163,7 @@ int main(int argc, char **argv) {
     QCheckBox::indicator:checked { background:#23c891; border:1px solid #23c891; border-radius:3px; }
     QCheckBox::indicator:unchecked { background:white; border:1px solid #cfd1d2; border-radius:3px; }
     QComboBox,QSpinBox { min-height:25px; padding:0 8px; border:0; background:transparent; color:#777; }
+    QComboBox QAbstractItemView { background:#fff; color:#202124; }
     QPushButton { min-height:26px; padding:0 14px; background:white; border:1px solid #d9d9d9; border-radius:4px; }
     QPushButton:hover { border-color:#23c891; }
     QPushButton#greenButton { color:white; background:#23c891; border-color:#23c891; min-height:28px; }
@@ -748,8 +1237,7 @@ int main(int argc, char **argv) {
   rightLayout->addWidget(pages, 1);
   root->addWidget(right, 1);
   QObject::connect(close, &QAbstractButton::clicked, &window, &QWidget::close);
-  close->move(458, 0);
-  close->raise();
+  window.anchorCloseButton(close);
 
   auto input = page("输入");
   auto *pinyin = new QRadioButton("拼音输入"),
@@ -807,7 +1295,7 @@ int main(int argc, char **argv) {
   auto *emojiSetup = new QPushButton("设置...");
   QObject::connect(emojiSetup, &QPushButton::clicked, [&window] {
     runToggleDialog(&window, "表情和颜文字推荐",
-                    {{"微信表情文字", "wechat_emoji", false},
+                    {{"微信表情（仅微信客户端）", "wechat_emoji", true},
                      {"Emoji", "normal_emoji", true},
                      {"颜文字", "kaomoji", true},
                      {"大表情", "large_emoji", true},
@@ -817,6 +1305,9 @@ int main(int argc, char **argv) {
       {row("智能拼写", "精准匹配候选词，大幅提升打字效率",
            toggle(wetype::settingBool(settings.value("smart_input"), true),
                   true, "smart_input")),
+       row("英文单词补全", "英文模式下按词频显示候选，按空格补全首项",
+           toggle(wetype::settingBool(settings.value("english_completion"), false),
+                  true, "english_completion")),
        row("表情和颜文字推荐", {}, emojiSetup, 50)}));
   auto *languageSetup = new QPushButton("设置..."),
        *fuzzySetup = new QPushButton("设置...");
@@ -844,8 +1335,34 @@ int main(int argc, char **argv) {
                      {"an/ai", "fuzzy_an_ai", false},
                      {"eng/ong", "fuzzy_eng_ong", false}});
   });
+  auto *chinesePunctuation =
+      toggle(wetype::settingBool(settings.value("chinese_punctuation"), true),
+             true, "chinese_punctuation");
+  auto *rememberPunctuation =
+      toggle(wetype::settingBool(settings.value("remember_punctuation"), false),
+             true, "remember_punctuation");
+  auto *punctuationMappings = new QPushButton("设置...");
+  QObject::connect(punctuationMappings, &QPushButton::clicked, &window,
+                   [&window] { editPunctuationMappings(&window); });
+  QObject::connect(&app, &QGuiApplication::applicationStateChanged, input.widget,
+                   [=](Qt::ApplicationState state) {
+                     if (state != Qt::ApplicationActive)
+                       return;
+                     const auto latest = readSettings();
+                     const QSignalBlocker chineseBlock(chinesePunctuation);
+                     const QSignalBlocker rememberBlock(rememberPunctuation);
+                     chinesePunctuation->setChecked(wetype::settingBool(
+                         latest.value("chinese_punctuation"), true));
+                     rememberPunctuation->setChecked(wetype::settingBool(
+                         latest.value("remember_punctuation"), false));
+                   });
   input.body->addWidget(rowsCard(
-      {row("输入中文时，将「/?」按键替换为 、", {},
+      {row("中文模式默认使用中文标点", "关闭后默认使用 , . ! ? 等英文标点，独立于全半角",
+           chinesePunctuation),
+       row("自定义中文标点", "为中文半角标点设置单键输出", punctuationMappings),
+       row("记住中英文标点切换", "开启后，Ctrl + . 的选择成为默认偏好，切换输入框或重启后仍保留",
+           rememberPunctuation),
+       row("输入中文时，将「/?」按键替换为 、", {},
            toggle(
                wetype::settingBool(settings.value("slash_punctuation"), true),
                true, "slash_punctuation"),
@@ -855,6 +1372,10 @@ int main(int argc, char **argv) {
            toggle(
                wetype::settingBool(settings.value("symbol_auto_change"), true),
                true, "symbol_auto_change")),
+       row("数字后的句号遇空格转为小数点",
+           "需开启符号自动转换。输入数字、句点、空格会得到小数点和空格。",
+           toggle(wetype::settingBool(settings.value("decimal_before_space"), false),
+                  true, "decimal_before_space")),
        row("符号自动补全", "自动补全成对符号的右半部分",
            toggle(wetype::settingBool(settings.value("symbol_auto_pair"), true),
                   true, "symbol_auto_pair")),
@@ -864,6 +1385,16 @@ int main(int argc, char **argv) {
                       settings.value("remember_language_per_app"), true),
                   true, "remember_language_per_app")),
        row("模糊拼音", {}, fuzzySetup, 52)}));
+  input.body->addWidget(rowsCard(
+      {row("自动添加中英文空格", "开启后自动调整汉字与英文字母、数字之间的间距",
+           toggle(wetype::settingBool(settings.value("auto_space"), false),
+                  true, "auto_space")),
+       row("中文和数字间加空格", "例如：你好 2024",
+           toggle(wetype::settingBool(settings.value("auto_space_digit"), true),
+                  true, "auto_space_digit")),
+       row("中文和英文间加空格", "例如：你好 Hello",
+           toggle(wetype::settingBool(settings.value("auto_space_english"), true),
+                  true, "auto_space_english"))}));
   input.body->addWidget(rowsCard(
       {row("单机模式",
            "无需网络，单机离线使用。不支持跨设备、表情推荐、问 AI 等联网功能",
@@ -882,32 +1413,38 @@ int main(int argc, char **argv) {
       {"icon_speech", "语音实时转写到输入框，表达又快又准"},
       {"icon_time", "连续输入不限时长，超长内容轻松记"},
       {"icon_many", "支持中文、英文及多种方言自由混说"}};
+  QList<QLabel *> voiceFeatureLabels;
+  QWidget *voiceLanguageArrow = nullptr;
   for (const auto &[icon, text] : voiceFeatures) {
     auto *feature = new QWidget;
     auto *layout = new QHBoxLayout(feature);
     layout->setContentsMargins(4, 1, 4, 1);
     layout->setSpacing(10);
     layout->addWidget(iconLabel(icon, 18));
-    layout->addWidget(new QLabel(text), 1);
-    if (icon == "icon_many")
-      layout->addWidget(iconLabel("icon_about_arrow", 14));
+    auto *label = new QLabel(text);
+    label->setWordWrap(true);
+    voiceFeatureLabels.append(label);
+    layout->addWidget(label, 1);
+    if (icon == "icon_many") {
+      voiceLanguageArrow = iconLabel("icon_about_arrow", 14);
+      layout->addWidget(voiceLanguageArrow);
+    }
     voiceHeroLayout->addWidget(feature);
   }
   voice.body->addWidget(voiceHero);
   voice.body->addWidget(rowsCard(
-      {row("快捷键", {}, nullptr, 44),
-       shortcutRow(
-           "启动语音输入",
-           wetype::settingBool(settings.value("voice_launch_shortcut"), true),
-           {"Ctrl", "Win", "Shift", "×"},
-           "按下可开启语音输入，按任意键均可结束", true,
-           "voice_launch_shortcut"),
-       shortcutRow(
-           "按住说话",
-           wetype::settingBool(settings.value("voice_hold_shortcut"), true),
-           {"Ctrl", "Win", "×"}, "按住可语音输入，松手结束", true,
-           "voice_hold_shortcut")}));
+      {row("快捷键", "在其他应用的文本框中使用；点击按键可修改", nullptr, 62),
+       voiceShortcutRow("启动语音输入",
+                        "按下启动或结束；\n空格结束，回车上屏，Esc 取消",
+                        "voice_launch_shortcut", "voice_launch_key",
+                        "Control+Super+Shift_L"),
+       voiceShortcutRow("按住说话", "按住可语音输入，松手结束",
+                        "voice_hold_shortcut", "voice_hold_key",
+                        "Control+Super_L")}));
   auto *microphone = new QComboBox;
+  microphone->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+  microphone->setMinimumContentsLength(12);
+  microphone->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
   microphone->addItem("自动检测");
   QProcess pipewire;
   pipewire.start(QStringLiteral("pw-dump"), QStringList{});
@@ -926,12 +1463,56 @@ int main(int argc, char **argv) {
         microphone->addItem(name, target);
     }
   }
-  const auto savedMicrophone = settings.value("voice_microphone").toString();
-  if (!savedMicrophone.isEmpty()) {
-    const int index = microphone->findData(savedMicrophone);
-    if (index >= 0)
-      microphone->setCurrentIndex(index);
+  if (microphone->count() == 1) {
+    // PulseAudio 13 (Ubuntu 20.04) has no JSON output. Keep the text keys
+    // stable across desktop languages when querying older audio servers.
+    QProcess pulse;
+    auto environment = QProcessEnvironment::systemEnvironment();
+    environment.insert(QStringLiteral("LC_ALL"), QStringLiteral("C"));
+    pulse.setProcessEnvironment(environment);
+    pulse.start(QStringLiteral("pactl"), {QStringLiteral("list"),
+                                        QStringLiteral("sources")});
+    if (pulse.waitForFinished(2000) && pulse.exitCode() == 0) {
+      QString target, description;
+      bool monitor = false;
+      auto addSource = [&] {
+        if (!target.isEmpty() && !monitor)
+          microphone->addItem(description.isEmpty() ? target : description,
+                              target);
+      };
+      const auto lines = QString::fromUtf8(pulse.readAllStandardOutput())
+                             .split(QLatin1Char('\n'));
+      for (const auto &line : lines) {
+        const auto field = line.trimmed();
+        if (line.startsWith(QStringLiteral("Source #"))) {
+          addSource();
+          target.clear();
+          description.clear();
+          monitor = false;
+        } else if (field.startsWith(QStringLiteral("Name: "))) {
+          target = field.mid(6);
+        } else if (field.startsWith(QStringLiteral("Description: "))) {
+          description = field.mid(13);
+        } else if (field.startsWith(QStringLiteral("Monitor of Sink: "))) {
+          monitor = field.mid(17) != QStringLiteral("n/a");
+        }
+      }
+      addSource();
+    }
   }
+  const auto savedMicrophone = settings.value("voice_microphone").toString();
+  if (!savedMicrophone.isEmpty() && savedMicrophone != QStringLiteral("自动检测")) {
+    int index = microphone->findData(savedMicrophone);
+    if (index < 0) {
+      microphone->addItem(savedMicrophone + QStringLiteral("（当前不可用）"),
+                          savedMicrophone);
+      index = microphone->count() - 1;
+    }
+    microphone->setCurrentIndex(index);
+  }
+  microphone->setToolTip(microphone->currentText());
+  QObject::connect(microphone, &QComboBox::currentTextChanged,
+                   microphone, &QWidget::setToolTip);
   QObject::connect(
       microphone, qOverload<int>(&QComboBox::currentIndexChanged), [microphone](int index) {
         writeSetting("voice_microphone",
@@ -949,14 +1530,54 @@ int main(int argc, char **argv) {
   QObject::connect(
       punctuationMode, &QComboBox::currentTextChanged,
       [](const QString &value) { writeSetting("voice_punctuation", value); });
+  auto *provider = new QComboBox;
+  provider->setObjectName("voice-provider");
+  provider->addItems({"原版在线", "本地离线"});
+  provider->setCurrentIndex(settings.value("voice_provider").toString() == "local" ? 1 : 0);
+  auto *voiceLocalModel = new OfflineVoiceModelPanel;
+  auto *polishToggle = toggle(wetype::settingBool(settings.value("voice_smart_polish"), true), true, "voice_smart_polish");
+  auto updateProvider = [=](int index) {
+    voiceLocalModel->setLocal(index == 1);
+    polishToggle->setEnabled(index == 0);
+    polishToggle->setToolTip(index == 1 ? "智能整理需要联网，仅在原版在线识别时使用" : "");
+    const auto model = voiceLocalModel->modelSelector()->currentData().toString();
+    const bool streaming = model == "wetype" || model == "xasr";
+    const QStringList localFeatures{streaming ? "边说边出字，在本机完成识别" : "停顿后分段出字，在本机完成识别",
+                                   "单次最长十分钟，空格结束、回车确认", "语言范围见所选模型，录音不上传"};
+    for (int i = 0; i < voiceFeatureLabels.size(); ++i)
+      voiceFeatureLabels[i]->setText(index == 1 ? localFeatures[i] : voiceFeatures[i].second);
+    if (voiceLanguageArrow) voiceLanguageArrow->setVisible(index == 0);
+  };
+  updateProvider(provider->currentIndex());
+  QObject::connect(voiceLocalModel->modelSelector(), qOverload<int>(&QComboBox::currentIndexChanged), [=] {
+    updateProvider(provider->currentIndex());
+  });
+  QObject::connect(provider, qOverload<int>(&QComboBox::currentIndexChanged), [=](int index) {
+    if (!writeSetting("voice_provider", index == 1 ? "local" : "original")) {
+      QSignalBlocker block(provider); provider->setCurrentIndex(1 - index);
+    }
+    updateProvider(provider->currentIndex());
+  });
+  voice.body->addWidget(rowsCard({row("识别方式", {}, provider, 48)}));
+  voice.body->addWidget(voiceLocalModel);
   voice.body->addWidget(
       rowsCard({row("麦克风", "设置语音输入的默认麦克风", microphone),
                 row("标点设置", {}, punctuationMode),
-                row("语音智能整理", {},
+                row("识别后复制到剪贴板",
+                    "识别完成后把结果写入系统剪贴板，终端等不接收输入的窗口可直接粘贴",
                     toggle(wetype::settingBool(
-                               settings.value("voice_smart_polish"), true),
-                           true, "voice_smart_polish"),
-                    52)}));
+                               settings.value("voice_copy_to_clipboard"), true),
+                           true, "voice_copy_to_clipboard"),
+                    74),
+                row("显示语音状态面板",
+                    "在候选框中显示语音进度。关闭后仍会显示错误提示。",
+                    toggle(wetype::settingBool(
+                               settings.value("voice_show_panel"), true),
+                           true, "voice_show_panel"),
+                    74),
+                row("语音智能整理", "仅原版在线识别可用",
+                    polishToggle,
+                    64)}));
   pages->addWidget(voice.widget);
 
   auto phrases = page("", false);
@@ -1076,7 +1697,7 @@ int main(int argc, char **argv) {
   auto visual = page("外观", false);
   auto *preview =
       new QLabel("<span style='background:#13b77a;color:white;padding:5px'>1 "
-                 "输入</span>　2 输入法　3 诗心　4 为新　5 唯心　6 微信");
+                 "输入</span>　2 输入法　3 诗心　4 为新　5 唯心");
   preview->setAlignment(Qt::AlignCenter);
   preview->setFixedHeight(180);
   preview->setStyleSheet(
@@ -1084,7 +1705,19 @@ int main(int argc, char **argv) {
   visual.body->addWidget(preview);
   auto *candidateSize = new QSlider(Qt::Horizontal);
   candidateSize->setRange(10, 18);
-  candidateSize->setValue(settings.value("candidate_size").toInt(13));
+  const auto fontDescription =
+      appearance.value("Font")
+          .section(QRegularExpression(QStringLiteral("[ \t]+[@#]")), 0, 0)
+          .trimmed();
+  const auto fontSizeMatch =
+      QRegularExpression(
+          QStringLiteral("(?:^|[ \t])([0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)(?:px)?$"))
+          .match(fontDescription);
+  bool fontSizeValid = false;
+  const auto fontSize = fontSizeMatch.captured(1).toDouble(&fontSizeValid);
+  candidateSize->setValue(fontSizeValid
+                              ? qRound(std::clamp(fontSize, 10.0, 18.0))
+                              : settings.value("candidate_size").toInt(13));
   auto *sliderBox = new QWidget;
   sliderBox->setFixedHeight(120);
   auto *sliderLayout = new QVBoxLayout(sliderBox);
@@ -1107,24 +1740,83 @@ int main(int argc, char **argv) {
                                                                      : 1;
   theme->setCurrentIndex(themeMode);
   visual.body->addWidget(rowsCard({row("主题模式", {}, theme, 48)}));
+  auto *preeditPosition = new QComboBox;
+  preeditPosition->addItems({"输入框内", "候选框内"});
+  preeditPosition->setCurrentIndex(
+      settings.value("preedit_position").toString() == "candidate" ? 1 : 0);
   visual.body->addWidget(rowsCard(
-      {row("候选框固定在拼音起始位置", "输入新字母时不跟随光标右移",
-           toggle(wetype::settingBool(settings.value("preedit_cursor_at_beginning"),
-                                      true),
-                  true, "preedit_cursor_at_beginning"),
-           64)}));
+      {row("拼音显示位置", "输入框不支持内嵌拼音时，自动显示在候选框内",
+           preeditPosition, 64)}));
+  QObject::connect(preeditPosition,
+                   qOverload<int>(&QComboBox::currentIndexChanged),
+                   [=](int index) {
+                     writeSetting("preedit_position",
+                                  index == 1 ? QStringLiteral("candidate")
+                                             : QStringLiteral("client"));
+                   });
+  auto *labelStyle = new QComboBox;
+  labelStyle->addItems({"微信风格", "Fcitx 默认"});
+  labelStyle->setCurrentIndex(
+      settings.value("candidate_label_style").toString() == "fcitx" ? 1 : 0);
+  visual.body->addWidget(
+      rowsCard({row("候选序号样式", "微信风格：1输入；Fcitx 默认：1. 输入",
+                    labelStyle, 64)}));
+  auto *pageSize = new QSpinBox;
+  pageSize->setRange(3, 9);
+  pageSize->setValue(settings.value("page_size").toInt(5));
+  visual.body->addWidget(rowsCard(
+      {row("每页候选数", "默认 5 项，可设置为 3–9 项", pageSize, 64)}));
+  auto updatePreview = [=] {
+    const QStringList words{"输入", "输入法", "诗心", "为新", "唯心",
+                            "维新", "威信", "微新", "惟心"};
+    QStringList candidates;
+    for (int i = 0; i < pageSize->value(); ++i) {
+      auto text = QString::number(i + 1) +
+                  (labelStyle->currentIndex() == 1 ? ". " : "") + words[i];
+      if (!i)
+        text = "<span style='background:#13b77a;color:white;padding:5px'>" +
+               text + "</span>";
+      candidates.append(text);
+    }
+    preview->setText(candidates.join(QStringLiteral("　")));
+  };
+  preview->setWordWrap(true);
+  updatePreview();
+  QObject::connect(pageSize, qOverload<int>(&QSpinBox::valueChanged),
+                   [=](int value) {
+                     writeSetting("page_size", value);
+                     updatePreview();
+                   });
+  QObject::connect(labelStyle, qOverload<int>(&QComboBox::currentIndexChanged),
+                   [=](int index) {
+                     writeSetting("candidate_label_style",
+                                  index == 1 ? QStringLiteral("fcitx")
+                                             : QStringLiteral("wetype"));
+                     updatePreview();
+                   });
   auto *appearanceStatus = new QLabel;
   appearanceStatus->setObjectName("rowSubtitle");
   visual.body->addWidget(appearanceStatus);
-  auto applyVisual = [=] {
-    writeSetting("candidate_size", candidateSize->value());
-    writeSetting("theme_mode", theme->currentIndex());
-    applyClassicTheme(theme->currentIndex(), candidateSize->value(),
-                      appearanceStatus);
+  auto appliedSize = std::make_shared<int>(candidateSize->value());
+  auto applySize = [=] {
+    if (candidateSize->value() == *appliedSize)
+      return;
+    if (applyClassicTheme(theme->currentIndex(), candidateSize->value(), false,
+                          appearanceStatus)) {
+      *appliedSize = candidateSize->value();
+      writeSetting("candidate_size", candidateSize->value());
+    }
   };
-  QObject::connect(candidateSize, &QSlider::sliderReleased, applyVisual);
-  QObject::connect(theme, qOverload<int>(&QComboBox::currentIndexChanged),
-                   [=](int) { applyVisual(); });
+  QObject::connect(candidateSize, &QSlider::sliderReleased, applySize);
+  QObject::connect(candidateSize, &QSlider::valueChanged, [=](int) {
+    if (!candidateSize->isSliderDown())
+      applySize();
+  });
+  QObject::connect(
+      theme, qOverload<int>(&QComboBox::currentIndexChanged), [=](int index) {
+        if (applyClassicTheme(index, std::nullopt, true, appearanceStatus))
+          writeSetting("theme_mode", index);
+      });
   pages->addWidget(visual.widget);
 
   auto shortcuts = page("快捷键");
@@ -1140,35 +1832,42 @@ int main(int argc, char **argv) {
       new QLabel("系统默认支持“ctrl + 空格”切换中英文  修改");
   defaultShortcut->setObjectName("rowSubtitle");
   shortcuts.body->addWidget(defaultShortcut);
+  QStringList vModeTriggers;
+  bool usesBareV = false;
+  for (const auto &key : settings.value("v_mode_keys").toString("v").simplified().split(' ')) {
+    if (key.isEmpty())
+      continue;
+    usesBareV |= key == "v";
+    vModeTriggers << (key == "v" ? QStringLiteral("v → 空格") : key);
+  }
+  if (vModeTriggers.isEmpty())
+    vModeTriggers << QStringLiteral("未绑定");
   shortcuts.body->addWidget(rowsCard(
       {row("快捷使用", {}, nullptr, 44),
        shortcutRow("AI 助手  Beta",
                    wetype::settingBool(settings.value("ai_assistant"), true),
                    {"="}, "输入后按「=」可使用 AI 提问、表情推荐等功能", true,
                    "ai_assistant"),
-       shortcutRow(
-           "V 模式", wetype::settingBool(settings.value("v_mode"), true), {"V"},
-           "按「v」打开快捷功能栏，可使用计算、剪贴板、常用语、符号等功能",
-           true, "v_mode")}));
+       shortcutRow("V 模式",
+                   wetype::settingBool(settings.value("v_mode"), true), vModeTriggers,
+                   usesBareV ? "v 后按空格打开；可继续输入英文或 v1+1 等计算式"
+                             : "使用已配置的按键直接打开，仅在中文全拼中生效",
+                   true, "v_mode")}));
   shortcuts.body->addWidget(rowsCard(
-      {row("语音输入", {}, nullptr, 44),
-       shortcutRow(
-           "启动语音输入",
-           wetype::settingBool(settings.value("voice_launch_shortcut"), true),
-           {"Ctrl", "Win", "Shift", "×"},
-           "按下可开启语音输入，按任意键均可结束", true,
-           "voice_launch_shortcut"),
-       shortcutRow(
-           "按住说话",
-           wetype::settingBool(settings.value("voice_hold_shortcut"), true),
-           {"Ctrl", "Win", "×"}, "按住可语音输入，松手结束", true,
-           "voice_hold_shortcut")}));
+      {row("语音输入", "在其他应用的文本框中使用；点击按键可修改", nullptr, 62),
+       voiceShortcutRow("启动语音输入",
+                        "按下启动或结束；\n空格结束，回车上屏，Esc 取消",
+                        "voice_launch_shortcut", "voice_launch_key",
+                        "Control+Super+Shift_L"),
+       voiceShortcutRow("按住说话", "按住可语音输入，松手结束",
+                        "voice_hold_shortcut", "voice_hold_key",
+                        "Control+Super_L")}));
   shortcuts.body->addWidget(rowsCard(
       {row("输入状态切换", {}, nullptr, 44),
        shortcutRow(
            "全半角输入切换",
            wetype::settingBool(settings.value("half_full_switch"), false),
-           {"shift", "backslash-icon"}, {}, true, "half_full_switch"),
+           configuredKeyCaps("half_full_keys", "Shift+space"), {}, true, "half_full_switch"),
        shortcutRow(
            "中文下中英标点切换",
            wetype::settingBool(settings.value("punctuation_switch"), true),
@@ -1195,6 +1894,9 @@ int main(int argc, char **argv) {
                    {"shift + tab", "tab"}, {}, true, "page_shift_tab")}));
   shortcuts.body->addWidget(rowsCard(
       {row("候选词选择", {}, nullptr, 44),
+       row("左右中括号以词定字", "用 [ 或 ] 提交高亮词的首字或尾字。可定字时优先于括号翻页。",
+           toggle(wetype::settingBool(settings.value("candidate_edge_character"), false),
+                  true, "candidate_edge_character")),
        shortcutRow(
            "使用分号、引号选择第 2 位、第 3 位候选词",
            wetype::settingBool(settings.value("select_semicolon_quote"), false),
@@ -1409,12 +2111,173 @@ int main(int argc, char **argv) {
     QDesktopServices::openUrl(
         QUrl("https://github.com/panxuc/fcitx5-wetypex/issues"));
   });
+  auto *checkUpdates = new QPushButton("检查更新");
+  checkUpdates->setObjectName("checkAdapterUpdates");
+  auto *viewRelease = new QPushButton("查看下载");
+  viewRelease->hide();
+  auto *updateStatus = new QLabel;
+  updateStatus->setObjectName("rowSubtitle");
+  updateStatus->setTextFormat(Qt::PlainText);
+  updateStatus->setWordWrap(true);
+  updateStatus->hide();
+  auto *updateProcess = new QProcess(&window);
+  QObject::connect(checkUpdates, &QPushButton::clicked, [=] {
+    if (updateProcess->state() != QProcess::NotRunning)
+      return;
+    checkUpdates->setEnabled(false);
+    viewRelease->hide();
+    updateStatus->setText("正在检查适配层更新…");
+    updateStatus->show();
+    updateProcess->start(qEnvironmentVariable("WETYPE_UPDATE_LAUNCHER", WETYPE_UPDATE),
+                         {"--check-only"});
+  });
+  wetype::onProcessDone(updateProcess, &window, [=](int code, QProcess::ExitStatus) {
+    checkUpdates->setEnabled(true);
+    const auto result = QJsonDocument::fromJson(updateProcess->readAllStandardOutput()).object();
+    const auto state = result.value("status").toString();
+    const auto latest = result.value("version").toString();
+    if (code || state == "error" || state.isEmpty()) {
+      updateStatus->setText("无法检查更新，请稍后重试。");
+    } else if (state == "managed") {
+      updateStatus->setText("此安装由发行渠道管理，请在包管理器中检查更新。");
+    } else if (state == "current") {
+      updateStatus->setText("当前已是最新版本。");
+    } else if (state == "available" && result.value("source").toString() == "apt") {
+      const auto package = result.value("package").toString();
+      updateStatus->setText("APT 有可用更新 " + latest +
+                            "。使用 sudo apt install --only-upgrade " + package + " 更新。");
+    } else if (state == "available" && result.value("source").toString() == "github") {
+      static const QRegularExpression releaseVersion(R"(^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+-[0-9]+$)");
+      if (!releaseVersion.match(latest).hasMatch()) {
+        updateStatus->setText("无法识别更新版本，请稍后重试。");
+        return;
+      }
+      updateStatus->setText("可更新到 " + latest + "。");
+      viewRelease->setProperty("releaseVersion", latest);
+      viewRelease->show();
+    } else {
+      updateStatus->setText("无法识别更新结果，请稍后重试。");
+    }
+  });
+  QObject::connect(viewRelease, &QPushButton::clicked, [=] {
+    const auto latest = viewRelease->property("releaseVersion").toString();
+    QDesktopServices::openUrl(
+        QUrl("https://github.com/panxuc/fcitx5-wetypex/releases/tag/v" + latest));
+  });
   about.body->addWidget(rowsCard(
       {row("有新版本时自动更新", {},
            toggle(wetype::settingBool(settings.value("auto_update"), true),
                   true, "auto_update"),
            48),
+       row("适配层更新", {}, checkUpdates, 48),
        row("我要反馈", {}, feedback, 48)}));
+  about.body->addWidget(updateStatus);
+  about.body->addWidget(viewRelease, 0, Qt::AlignRight);
+  const auto runtimeRoot = QStandardPaths::writableLocation(
+      QStandardPaths::GenericDataLocation) + "/fcitx5-wetypex";
+  const auto runtimePath = qEnvironmentVariable("WETYPE_RUNTIME_DIR", runtimeRoot + "/runtime");
+  const auto supportedRuntime = readJsonObject(QStringLiteral(WETYPE_RUNTIME_PROFILES))
+                                    .value("default").toString();
+  auto *runtimeVersion = new QLabel;
+  runtimeVersion->setWordWrap(true);
+  runtimeVersion->setObjectName("rowSubtitle");
+  auto *runtimeUpdate = greenButton("下载并更新原版核心");
+  auto *runtimeRollback = new QPushButton("回退上个版本");
+  auto *runtimeCleanup = new QPushButton("清理旧版本");
+  runtimeUpdate->setObjectName("runtimeUpdate");
+  runtimeRollback->setObjectName("runtimeRollback");
+  runtimeCleanup->setObjectName("runtimeCleanup");
+  runtimeCleanup->setToolTip("保留当前、上个可回退版本和待应用更新，清理多余安装包及运行时；保留词库和配对数据");
+  auto *runtimeProcess = new QProcess(&window);
+  auto refreshRuntime = [=] {
+    const auto current = readJsonObject(runtimePath + "/runtime.json")
+                             .value("version").toString();
+    const auto pending = readJsonObject(runtimeRoot + "/runtime-pending.json");
+    const auto history = readJsonObject(runtimeRoot + "/runtime-history.json");
+    const auto operation = readJsonObject(runtimeRoot + "/runtime-operation.json");
+    const auto pid = operation.value("pid").toInt();
+    const bool operationAlive = pid > 0 ?
+        (!operation.value("start_ticks").toString().isEmpty() &&
+         processStartTicks(pid) == operation.value("start_ticks").toString())
+        : QDateTime::currentSecsSinceEpoch() - operation.value("started_at").toDouble() < 30;
+    const bool busy = runtimeProcess->state() != QProcess::NotRunning ||
+        (operation.value("busy").toBool() && operationAlive);
+    runtimeUpdate->setEnabled(!busy);
+    runtimeCleanup->setEnabled(!busy);
+    runtimeRollback->setEnabled(!busy &&
+        (pending.isEmpty() || !pending.value("error").toString().isEmpty()) &&
+        !history.value("previous").toString().isEmpty());
+    QString detail = "原版核心：" + (current.isEmpty()
+        ? (QFile::exists(runtimePath + "/image.macho") ? QStringLiteral("已安装旧版，更新后显示版本")
+                                                       : QStringLiteral("尚未安装")) : current);
+    if (!supportedRuntime.isEmpty())
+      detail += " · 支持版本：" + supportedRuntime;
+    if (busy)
+      detail += operation.value("operation").toString() == "cleanup"
+          ? QStringLiteral("\n正在清理旧版本，可继续输入…")
+          : QStringLiteral("\n正在准备并检查更新，可继续输入…");
+    else if (!pending.isEmpty()) {
+      const auto error = pending.value("error").toString();
+      const auto client = readJsonObject(runtimeRoot + "/runtime-client.json");
+      const bool liveClient = client.value("protocol").toInt() == 1 &&
+          QDateTime::currentSecsSinceEpoch() - client.value("updated_at").toDouble() < 10;
+      if (error.isEmpty() && pending.value("blocked_on").toString() == "voice")
+        detail += QStringLiteral("\n更新正在等待语音结束。录音或识别结束后将重试。");
+      else if (!error.isEmpty())
+        detail += "\n更新未应用：" + error;
+      else
+        detail += liveClient ? QStringLiteral("\n已准备就绪，将在输入结束后切换")
+                             : QStringLiteral("\n更新已准备。首次升级请重启 Fcitx5；之后可自动切换。");
+    }
+    else if (!operation.value("error").toString().isEmpty())
+      detail += "\n上次操作失败：" + operation.value("error").toString();
+    else if (operation.value("busy").toBool() && !operationAlive)
+      detail += QStringLiteral("\n上次操作已中断，可以重试。");
+    else if (operation.value("operation").toString() == "cleanup") {
+      const auto result = operation.value("result").toObject();
+      if (result.value("deferred").toBool())
+        detail += QStringLiteral("\n更新正在进行，稍后可再次清理。");
+      else if (result.contains("removed_bytes"))
+        detail += QStringLiteral("\n已清理 %1 MiB 文件，保留当前版本和回退版本。")
+            .arg(result.value("removed_bytes").toDouble() / (1024 * 1024), 0, 'f', 1);
+    }
+    for (const auto &warning : history.value("warnings").toArray())
+      if (!warning.toString().isEmpty())
+        detail += "\n" + warning.toString();
+    runtimeVersion->setText(detail);
+  };
+  auto runRuntime = [=, &window](const QString &operation) {
+    if (operation == "update" && !QFile::exists(runtimePath + "/image.macho") &&
+        QMessageBox::question(&window, "下载原版核心",
+            "将从微信输入法官方网站下载兼容版本。请阅读并同意原版软件许可后继续。") != QMessageBox::Yes)
+      return;
+    runtimeProcess->setProgram(qEnvironmentVariable("WETYPE_SETUP_LAUNCHER", WETYPE_SETUP));
+    runtimeProcess->setProperty("runtimeOperation", operation);
+    runtimeProcess->setArguments(operation == "cleanup" ? QStringList{"--cleanup", "--background"}
+        : operation == "rollback" ? QStringList{"--rollback", "--defer", "--background"}
+        : QStringList{"--update", "--download", "--accept-upstream-license", "--defer", "--background"});
+    runtimeProcess->start();
+    refreshRuntime();
+  };
+  QObject::connect(runtimeUpdate, &QPushButton::clicked, [=] { runRuntime("update"); });
+  QObject::connect(runtimeRollback, &QPushButton::clicked, [=] { runRuntime("rollback"); });
+  QObject::connect(runtimeCleanup, &QPushButton::clicked, [=] { runRuntime("cleanup"); });
+  wetype::onProcessDone(runtimeProcess, &window, [=, &window](int code, QProcess::ExitStatus) {
+    if (code)
+      QMessageBox::warning(&window, "原版核心管理", QString::fromUtf8(
+          runtimeProcess->readAllStandardError()).right(1500));
+    refreshRuntime();
+  });
+  about.body->addWidget(runtimeVersion);
+  auto *runtimeButtons = new QHBoxLayout;
+  runtimeButtons->addWidget(runtimeUpdate);
+  runtimeButtons->addWidget(runtimeRollback);
+  runtimeButtons->addWidget(runtimeCleanup);
+  about.body->addLayout(runtimeButtons);
+  auto *runtimeTimer = new QTimer(&window);
+  QObject::connect(runtimeTimer, &QTimer::timeout, refreshRuntime);
+  runtimeTimer->start(1500);
+  refreshRuntime();
   about.body->addStretch();
   auto *copyright =
       new QLabel("WeTypeX 社区项目\n原版核心及相关商标归其权利人所有\n"

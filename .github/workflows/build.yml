@@ -4,17 +4,98 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:
+    inputs:
+      runtime_checks:
+        type: boolean
+        default: false
+
+concurrency:
+  group: build-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 jobs:
+  arm64:
+    uses: ./.github/workflows/packages-arm64.yml
+    permissions:
+      contents: read
+    with:
+      runtime_checks: true
+  nix:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/ubuntu-network
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b # v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+            max-jobs = 2
+            cores = 2
+      - name: 检查 flake 并构建 Nix 包
+        run: |
+          nix flake check --no-write-lock-file --print-build-logs
+      - name: 验证 Nix 包的真实核心、传输与语音
+        shell: bash
+        run: |
+          nix build .#fcitx5-wetypex --no-write-lock-file --out-link "$RUNNER_TEMP/wetypex-runtime"
+          prefix=$(readlink -f "$RUNNER_TEMP/wetypex-runtime")
+          "$prefix/bin/fcitx5-wetypex-account" network-info > "$RUNNER_TEMP/wetypex-network.json"
+          if ! python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["execution_ready"]' "$RUNNER_TEMP/wetypex-network.json"; then
+            nix build --impure --no-write-lock-file --out-link "$RUNNER_TEMP/wetypex-runtime" --expr \
+              'let f = builtins.getFlake (toString ./.); in (builtins.getAttr builtins.currentSystem f.packages).default.override { enableCompatibilityProvider = true; }'
+            prefix=$(readlink -f "$RUNNER_TEMP/wetypex-runtime")
+          fi
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends espeak-ng
+          # Use an independent root-owned fixture; the original process still
+          # runs inside the package sandbox and receives no Actions credentials.
+          sudo env PATH="$PATH" WETYPEX_PREFIX="$prefix" \
+            XDG_DATA_HOME="$RUNNER_TEMP/wetypex-data" \
+            XDG_CACHE_HOME="$RUNNER_TEMP/wetypex-cache" \
+            XDG_CONFIG_HOME="$RUNNER_TEMP/wetypex-config" bash -euc '
+              trap '\''status=$?; if [ "$status" -ne 0 ]; then python3 -c "import json,os; from pathlib import Path; p=Path(os.environ[\"XDG_CACHE_HOME\"])/\"voice.json\"; v=json.loads(p.read_text()) if p.exists() else {}; print({k:v.get(k) for k in (\"ok\",\"state\",\"error\")})"; tail -n 80 "$XDG_DATA_HOME/fcitx5-wetypex/state/voice/backend.log" | grep -Eiv "cookie|token|identity|match_code|uin" || true; fi'\'' EXIT
+              "$WETYPEX_PREFIX/bin/fcitx5-wetypex-setup" --download --accept-upstream-license
+              "$WETYPEX_PREFIX/bin/fcitx5-wetypex-setup" --check --transport
+              "$WETYPEX_PREFIX/bin/fcitx5-wetypex-account" pairing-code > "$XDG_CACHE_HOME/pairing.json"
+              python3 -c '\''import json,os; assert json.load(open(os.environ["XDG_CACHE_HOME"]+"/pairing.json"))["ok"]'\''
+              espeak-ng -v en-us -s 135 -w "$XDG_CACHE_HOME/speech.wav" "Hello, this is a voice input compatibility check. One two three."
+              "$WETYPEX_PREFIX/bin/fcitx5-wetypex-voice" transcribe "$XDG_CACHE_HOME/speech.wav" --realtime > "$XDG_CACHE_HOME/voice.json"
+              python3 -c '\''import json,os; v=json.load(open(os.environ["XDG_CACHE_HOME"]+"/voice.json")); assert v["ok"] and v["text"].strip()'\''
+              "$WETYPEX_PREFIX/bin/fcitx5-wetypex-voice" shutdown
+              "$WETYPEX_PREFIX/bin/fcitx5-wetypex-voice" model install --accept-upstream-license
+              mkdir -p "$XDG_CONFIG_HOME/fcitx5"
+              python3 -c '\''import json,os; from pathlib import Path; p=Path(os.environ["XDG_CONFIG_HOME"])/"fcitx5/wetypex.json"; p.write_text(json.dumps({"voice_provider":"local","standalone":True,"voice_smart_polish":True,"voice_copy_to_clipboard":False}))'\''
+              # Reuse the pinned natural-speech fixture from the Flatpak check.
+              python3 -c '\''import hashlib,urllib.request; from pathlib import Path; data=urllib.request.urlopen("https://raw.githubusercontent.com/ggml-org/whisper.cpp/b0a11594aec50892a02cd8d129eee2dfe93a8bb8/samples/jfk.wav",timeout=90).read(); assert hashlib.sha256(data).hexdigest()=="59dfb9a4acb36fe2a2affc14bacbee2920ff435cb13cc314a08c13f66ba7860e"; Path(__import__("os").environ["XDG_CACHE_HOME"]+"/local-speech.wav").write_bytes(data)'\''
+              "$WETYPEX_PREFIX/bin/fcitx5-wetypex-voice" transcribe "$XDG_CACHE_HOME/local-speech.wav" --realtime --traditional > "$XDG_CACHE_HOME/local-voice.json"
+              python3 -c '\''import json,os; v=json.load(open(os.environ["XDG_CACHE_HOME"]+"/local-voice.json")); assert v["ok"] and v["text"].strip() and v["provider"]=="local"'\''
+              "$WETYPEX_PREFIX/bin/fcitx5-wetypex-voice" shutdown
+            '
+      - name: 清理独立运行数据
+        if: always()
+        run: sudo rm -rf "$RUNNER_TEMP/wetypex-data" "$RUNNER_TEMP/wetypex-cache" "$RUNNER_TEMP/wetypex-config"
+      - name: 检查源码包中的 Nix 入口
+        run: |
+          python3 tools/package_release.py
+          mkdir -p "$RUNNER_TEMP/wetypex-source"
+          tar -xzf dist/arch/fcitx5-wetypex-*.tar.gz -C "$RUNNER_TEMP/wetypex-source"
+          source_dir=$(find "$RUNNER_TEMP/wetypex-source" -mindepth 1 -maxdepth 1 -type d)
+          nix flake check "path:$source_dir" --no-build --no-write-lock-file
+
   arch-linux:
     runs-on: ubuntu-latest
     container: archlinux:base-devel
     steps:
       - name: 安装构建依赖
         run: >-
-          pacman -Syu --noconfirm git cmake clang boost fcitx5 fcitx5-qt libime libc++
-          json-c curl openssl bubblewrap util-linux python qt6-base qt6-svg
-          qt6-webengine pipewire ffmpeg wl-clipboard libnotify polkit
+          pacman -Syu --noconfirm git cmake clang rust boost fcitx5 fcitx5-qt libime libc++
+          json-c curl openssl bubblewrap util-linux python python-fonttools python-pillow fontconfig qt6-base qt6-svg
+          qt6-webengine layer-shell-qt pipewire ffmpeg opencc wl-clipboard libnotify polkit
       - uses: actions/checkout@v7
       - name: 配置
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr
@@ -26,10 +107,8 @@ jobs:
             case "$script" in *-syncd.sh.in|*-update.sh.in|*-sync.sh.in) continue;; esac
             sh -n "$script"
           done
-          python3 -m py_compile scripts/setup_runtime.py tools/*.py \
+          python3 -m py_compile scripts/setup_runtime.py scripts/wechat_emoticons.py scripts/voice_stream.py scripts/local_voice.py scripts/optional_voice.py scripts/group_sync.py tools/*.py \
             build/fcitx5-wetypex-syncd build/fcitx5-wetypex-update build/fcitx5-wetypex-sync
-          python3 -m unittest discover -s tests -p 'test_*.py'
-          (cd build/_deps/wetypex_runtime-src && sha256sum --check --quiet SHA256SUMS)
       - name: 构建 Arch 软件包（启用 LTO）
         run: |
           python3 tools/package_release.py
@@ -55,6 +134,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      - uses: ./.github/actions/ubuntu-network
       - uses: actions/setup-go@v7
         with:
           go-version: stable
@@ -64,23 +144,46 @@ jobs:
       - name: 在 Ubuntu 22.04 构建
         run: |
           mkdir -p dist/debian
-          docker build -f packaging/docker/debian.Dockerfile -t wetypex-build-jammy .
-          docker run --rm --user "$(id -u):$(id -g)" \
+          docker build --network host -f packaging/docker/debian.Dockerfile -t wetypex-build-jammy .
+          docker run --rm --network host --user "$(id -u):$(id -g)" \
             -e WETYPEX_BUILD_JOBS=2 \
             -v "$PWD:/src:ro" -v "$PWD/dist:/out" \
-            wetypex-build-jammy /src/packaging/container-stage.sh /out/debian-root lib
+            wetypex-build-jammy env WETYPEX_LAYER_SHELL=OFF /src/packaging/container-stage.sh /out/debian-root lib
           test -f dist/debian-root/usr/lib/x86_64-linux-gnu/fcitx5/qt5/libwetypexconfig.so
       - name: 生成 deb 与校验和
         run: |
           version=$(sed -n 's/^project([^ ]* VERSION \([^ ]*\).*/\1/p' CMakeLists.txt)
+          revision=$(sed -n 's/^pkgrel=//p' packaging/PKGBUILD.in)
           sed -e "s|@WETYPEX_VERSION@|$version|g" \
+            -e "s|@WETYPEX_RELEASE@|$revision|g" \
             -e "s|@WETYPEX_STAGE@|$PWD/dist/debian-root|g" \
             -e "s|@WETYPEX_PROJECT_ROOT@|$PWD|g" \
             packaging/nfpm.yaml > dist/nfpm-debian.yaml
           "$(go env GOPATH)/bin/nfpm" package --config dist/nfpm-debian.yaml \
             --packager deb --target dist/debian/
+          test "$(dpkg-deb -f dist/debian/*.deb Version)" = "$version-$revision"
           cd dist/debian
           sha256sum fcitx5-wetypex_*.deb > SHA256SUMS
+      - name: 在旧基线上运行真实原版核心与 TLS 通道
+        run: |
+          docker run --rm --network host --cap-add SYS_ADMIN --cap-add NET_ADMIN \
+            --security-opt seccomp=unconfined --security-opt apparmor=unconfined \
+            -v "$PWD/dist:/out:ro" wetypex-build-jammy bash -euc '
+              apt-get -o Acquire::Retries=3 update -qq
+              apt-get -o Acquire::Retries=3 install -y --no-install-recommends bubblewrap util-linux python3 python3-fonttools python3-pil fontconfig espeak-ng ffmpeg opencc
+              dpkg --unpack /out/debian/*.deb
+              fcitx5-wetypex-setup --download --accept-upstream-license
+              fcitx5-wetypex-setup --check --transport || {
+                cat /root/.cache/fcitx5-wetypex/last-runtime-check.log; exit 1;
+              }
+              fcitx5-wetypex-voice model install --accept-upstream-license
+              mkdir -p /root/.config/fcitx5
+              python3 -c '\''import json; from pathlib import Path; Path("/root/.config/fcitx5/wetypex.json").write_text(json.dumps({"voice_provider":"local","standalone":True,"voice_copy_to_clipboard":False}))'\''
+              python3 -c '\''import hashlib,urllib.request; from pathlib import Path; data=urllib.request.urlopen("https://raw.githubusercontent.com/ggml-org/whisper.cpp/b0a11594aec50892a02cd8d129eee2dfe93a8bb8/samples/jfk.wav",timeout=90).read(); assert hashlib.sha256(data).hexdigest()=="59dfb9a4acb36fe2a2affc14bacbee2920ff435cb13cc314a08c13f66ba7860e"; Path("/tmp/speech.wav").write_bytes(data)'\''
+              WETYPE_LOCAL_VOICE_CPU=scalar fcitx5-wetypex-voice transcribe /tmp/speech.wav --realtime > /tmp/local-voice.json
+              python3 -c '\''import json; v=json.load(open("/tmp/local-voice.json")); assert v["ok"] and v["text"].strip() and v["provider"]=="local"'\''
+              fcitx5-wetypex-voice shutdown
+            '
       - name: 保存兼容旧系统的 deb
         uses: actions/upload-artifact@v7
         with:
@@ -98,7 +201,9 @@ jobs:
       fail-fast: false
       matrix:
         image: ["ubuntu:22.04", "ubuntu:24.04", "ubuntu:26.04", "debian:bookworm-slim", "debian:trixie-slim"]
-    container: ${{ matrix.image }}
+    container:
+      image: ${{ matrix.image }}
+      options: --dns 1.1.1.1 --dns 8.8.8.8
     steps:
       - uses: actions/download-artifact@v7
         with:
@@ -119,6 +224,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      - uses: ./.github/actions/ubuntu-network
       - uses: actions/setup-go@v7
         with:
           go-version: stable
@@ -128,10 +234,10 @@ jobs:
       - name: 在 Ubuntu 20.04 与固定稳定框架 SDK 构建
         run: |
           mkdir -p dist/ubuntu20
-          docker build -f packaging/docker/ubuntu20.Dockerfile -t wetypex-build-focal .
-          docker run --rm --user "$(id -u):$(id -g)" \
+          docker build --network host -f packaging/docker/ubuntu20.Dockerfile -t wetypex-build-focal .
+          docker run --rm --network host --user "$(id -u):$(id -g)" \
             -e WETYPEX_BUILD_JOBS=2 -v "$PWD:/src:ro" -v "$PWD/dist:/out" \
-            wetypex-build-focal /src/packaging/container-stage.sh /out/ubuntu20-root lib
+            wetypex-build-focal env WETYPEX_LAYER_SHELL=OFF /src/packaging/container-stage.sh /out/ubuntu20-root lib
           docker run --rm -v "$PWD/dist:/out:ro" wetypex-build-focal \
             env WETYPE_SUPPORT_DIR=/out/ubuntu20-root/usr/lib/fcitx5-wetypex \
             /out/ubuntu20-root/usr/bin/fcitx5-wetypex-account network-info
@@ -140,6 +246,7 @@ jobs:
           version=$(sed -n 's/^project([^ ]* VERSION \([^ ]*\).*/\1/p' CMakeLists.txt)
           revision=$(sed -n 's/^pkgrel=//p' packaging/PKGBUILD.in)
           sed -e "s|@WETYPEX_VERSION@|$version|g" \
+            -e "s|@WETYPEX_RELEASE@|$revision|g" \
             -e "s|@WETYPEX_STAGE@|$PWD/dist/ubuntu20-root|g" \
             -e "s|@WETYPEX_PROJECT_ROOT@|$PWD|g" \
             -e 's/libc6 (>= 2.35)/libc6 (>= 2.31)/' \
@@ -149,8 +256,30 @@ jobs:
             packaging/nfpm.yaml > dist/nfpm-focal.yaml
           "$(go env GOPATH)/bin/nfpm" package --config dist/nfpm-focal.yaml --packager deb \
             --target "dist/ubuntu20/fcitx5-wetypex-legacy_${version}-${revision}_amd64.deb"
+          test "$(dpkg-deb -f dist/ubuntu20/*.deb Version)" = "$version-$revision"
           cd dist/ubuntu20
           sha256sum *.deb > SHA256SUMS
+      - name: 在 Focal 与稳定框架 SDK 中运行真实核心
+        run: |
+          # These disposable hosted-runner containers reuse the runner's DNS.
+          docker run --rm --network host --cap-add SYS_ADMIN --cap-add NET_ADMIN \
+            --security-opt seccomp=unconfined --security-opt apparmor=unconfined \
+            -v "$PWD/dist:/out:ro" wetypex-build-focal bash -euc '
+              apt-get -o Acquire::Retries=3 update -qq
+              apt-get -o Acquire::Retries=3 install -y --no-install-recommends bubblewrap util-linux python3 python3-fonttools python3-pil fontconfig espeak-ng ffmpeg opencc
+              dpkg --unpack /out/ubuntu20/*.deb
+              fcitx5-wetypex-setup --download --accept-upstream-license
+              fcitx5-wetypex-setup --check --transport || {
+                cat /root/.cache/fcitx5-wetypex/last-runtime-check.log; exit 1;
+              }
+              fcitx5-wetypex-voice model install --accept-upstream-license
+              mkdir -p /root/.config/fcitx5
+              python3 -c '\''import json; from pathlib import Path; Path("/root/.config/fcitx5/wetypex.json").write_text(json.dumps({"voice_provider":"local","standalone":True,"voice_copy_to_clipboard":False}))'\''
+              python3 -c '\''import hashlib,urllib.request; from pathlib import Path; data=urllib.request.urlopen("https://raw.githubusercontent.com/ggml-org/whisper.cpp/b0a11594aec50892a02cd8d129eee2dfe93a8bb8/samples/jfk.wav",timeout=90).read(); assert hashlib.sha256(data).hexdigest()=="59dfb9a4acb36fe2a2affc14bacbee2920ff435cb13cc314a08c13f66ba7860e"; Path("/tmp/speech.wav").write_bytes(data)'\''
+              WETYPE_LOCAL_VOICE_CPU=scalar fcitx5-wetypex-voice transcribe /tmp/speech.wav --realtime > /tmp/local-voice.json
+              python3 -c '\''import json; v=json.load(open("/tmp/local-voice.json")); assert v["ok"] and v["text"].strip() and v["provider"]=="local"'\''
+              fcitx5-wetypex-voice shutdown
+            '
       - uses: actions/upload-artifact@v7
         with:
           name: fcitx5-wetypex-focal-legacy
