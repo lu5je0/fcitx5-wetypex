@@ -33,6 +33,7 @@ def worker():
     pinned = os.environ["WETYPEX_TEST_PIN_PREEDIT"] == "1"
     text_icon = os.environ["WETYPEX_TEST_TEXT_ICON"] == "1"
     default_english = os.environ["WETYPEX_TEST_DEFAULT_ENGLISH"] == "1"
+    shared_language = os.environ["WETYPEX_TEST_SHARED_LANGUAGE"] == "1"
     updates, preedits, commits, visible, properties = [], [], [], [], []
     client_preedits, panel_preedits, panel_cursors, spots = [], [], [], []
     client_preedit_formats = []
@@ -103,8 +104,9 @@ def worker():
             path, _ = method.CreateInputContext([("program", "wetypex-synthetic-test")])
             interface = "org.fcitx.Fcitx.InputContext1"
             ic = dbus.Interface(bus.get_object("org.fcitx.Fcitx5", path), interface)
-            ic.SetCapability(dbus.UInt64(((1 << 1) | (1 << 4) if inline_preedit else 0) |
-                                         (0 if kimpanel else (1 << 39))))
+            capability = dbus.UInt64(((1 << 1) | (1 << 4) if inline_preedit else 0) |
+                                     (0 if kimpanel else (1 << 39)))
+            ic.SetCapability(capability)
             anchor = [120, 180, 1, 24]
             ic.SetCursorRect(*anchor)
 
@@ -453,8 +455,7 @@ def worker():
             if inline_preedit and pinned:
                 assert all(cursor == 0 for text, cursor in client_preedits if text)
 
-            # Language belongs to the engine, across reactivation, existing
-            # contexts, new fields in the same app and entirely new apps.
+            # Reactivation and refocusing preserve the current language.
             press(0xffe1)
             controller.Deactivate()
             controller.Activate()
@@ -465,38 +466,61 @@ def worker():
             assert not press(ord("a")), "refocusing reset the language"
             check_status("英", "en")
             original_ic = ic
-            for program in ("wetypex-synthetic-test", "wetypex-other-app"):
-                other_path, _ = method.CreateInputContext([("program", program)])
-                other_ic = dbus.Interface(
-                    bus.get_object("org.fcitx.Fcitx5", other_path), interface)
-                other_ic.SetCapability(dbus.UInt64(
-                    ((1 << 1) | (1 << 4) if inline_preedit else 0) |
-                    (0 if kimpanel else (1 << 39))))
+
+            def open_context(program):
+                path, _ = method.CreateInputContext([("program", program)])
+                target = dbus.Interface(
+                    bus.get_object("org.fcitx.Fcitx5", path), interface)
+                target.SetCapability(capability)
+                return target
+
+            def focus(target):
+                nonlocal ic
                 ic.FocusOut()
-                ic = other_ic
+                ic = target
                 ic.FocusIn()
                 controller.Activate()
                 controller.SetCurrentIM("wetypex")
-                assert not press(ord("a")), f"new context lost English: {program}"
-                check_status("英", "en")
-                press(0xffe1)
-                check_status("中", "zh")
-                assert press(ord("x")), "new context did not switch to Chinese"
-                ic.Reset()
-                pump()
-                ic.FocusOut()
-                ic = original_ic
-                ic.FocusIn()
-                controller.Activate()
-                controller.SetCurrentIM("wetypex")
-                assert press(ord("x")), "existing context kept stale English"
-                check_status("中", "zh")
-                ic.Reset()
-                pump()
-                press(0xffe1)
-                check_status("英", "en")
-                other_ic.DestroyIC()
+
+            def check_language(english, message):
+                assert press(ord("a")) == (not english), message
+                check_status("英" if english else "中", "en" if english else "zh")
+                if not english:
+                    ic.Reset()
+                    pump()
+
+            same_app = open_context("wetypex-synthetic-test")
+            focus(same_app)
+            check_language(True, "new field lost the app's language")
             press(0xffe1)
+            focus(original_ic)
+            check_language(False, "field kept stale English after a switch")
+            same_app.DestroyIC()
+
+            # Set the first app opposite the default so sharing is detectable
+            # with either startup language.
+            first_english = not default_english
+            if first_english:
+                press(0xffe1)
+            other_app = open_context("wetypex-other-app")
+            focus(other_app)
+            other_english = first_english if shared_language else default_english
+            check_language(other_english, "new app started in the wrong language")
+            press(0xffe1)
+            other_english = not other_english
+            focus(original_ic)
+            if shared_language:
+                first_english = other_english
+            check_language(first_english, "switching languages leaked across apps")
+            other_app.DestroyIC()
+
+            other_app = open_context("wetypex-other-app")
+            focus(other_app)
+            check_language(other_english, "reopened app lost its language")
+            focus(original_ic)
+            other_app.DestroyIC()
+            if first_english:
+                press(0xffe1)
             check_status("中", "zh")
             # Single-character fallbacks after rank 50 must remain reachable
             # through the UI, including after phrase candidates for yixuan.
@@ -546,7 +570,8 @@ def worker():
                   "— Ctrl+b passthrough, six spaced labels, paging, Chinese commit,",
                   "preedit anchor, raw cursor editing, single preedit update per edit,",
                   "Unicode emoji, Ctrl+Delete/Ctrl+Backspace candidate forgetting, Shift raw commit,",
-                  "global language across applications and reactivation,",
+                  "shared language, reactivation," if shared_language else
+                  "per-application language, reactivation,",
                   "paging and selecting beyond rank 50")
             ic.DestroyIC()
         except Exception:
@@ -571,6 +596,7 @@ def main():
     parser.add_argument("--no-inline-preedit", action="store_true")
     parser.add_argument("--text-icon", action="store_true")
     parser.add_argument("--default-english", action="store_true")
+    parser.add_argument("--shared-language", action="store_true")
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.worker:
@@ -591,11 +617,14 @@ def main():
             "[Groups/0/Items/0]\nName=keyboard-us\nLayout=\n\n"
             "[Groups/0/Items/1]\nName=wetypex\nLayout=\n\n[GroupOrder]\n0=Default\n"
         )
-        (config / "wetypex.json").write_text(json.dumps({
+        settings = {
             "standalone": True, "auto_update": False,
             "default_language": "english" if args.default_english else "chinese",
             "preedit_cursor_at_beginning": not args.follow_cursor,
-        }))
+        }
+        if args.shared_language:
+            settings["remember_language_per_app"] = False
+        (config / "wetypex.json").write_text(json.dumps(settings))
         if args.text_icon:
             (config / "conf").mkdir()
             (config / "conf/kimpanel.conf").write_text("PreferTextIcon=True\n")
@@ -613,6 +642,7 @@ def main():
                    WETYPEX_TEST_PIN_PREEDIT="0" if args.follow_cursor else "1",
                    WETYPEX_TEST_TEXT_ICON="1" if args.text_icon else "0",
                    WETYPEX_TEST_DEFAULT_ENGLISH="1" if args.default_english else "0",
+                   WETYPEX_TEST_SHARED_LANGUAGE="1" if args.shared_language else "0",
                    WETYPEX_TEST_KIMPANEL="1" if args.kimpanel else "0")
         subprocess.run(["dbus-run-session", "--", sys.executable, str(Path(__file__).resolve()),
                         "--worker"], env=env, timeout=60, check=True)

@@ -859,6 +859,10 @@ int main(int argc, char **argv) {
            toggle(wetype::settingBool(settings.value("symbol_auto_pair"), true),
                   true, "symbol_auto_pair")),
        row("默认输入语言（中文/英文）", {}, languageSetup, 52),
+       row("按应用记住中英文", "切回应用时恢复上次使用的语言",
+           toggle(wetype::settingBool(
+                      settings.value("remember_language_per_app"), true),
+                  true, "remember_language_per_app")),
        row("模糊拼音", {}, fuzzySetup, 52)}));
   input.body->addWidget(rowsCard(
       {row("单机模式",

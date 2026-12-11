@@ -269,7 +269,7 @@ class WeType : public InputMethodEngineV2 {
   std::unique_ptr<EventSourceIO> reader_, writer_;
   std::unique_ptr<EventSourceTime> timer_;
   bool ready_ = false, failed_ = false;
-  bool english_ = false;
+  std::map<std::string, bool, std::less<>> englishByProgram_;
   uint64_t activity_ = 0;
   uint64_t restartAt_ = 0, restartBackoff_ = 250000;
   bool restartNeedsOpen_ = false;
@@ -316,6 +316,20 @@ class WeType : public InputMethodEngineV2 {
        symbolAutoChange_ = true, clipboardEnabled_ = false,
        networkEnabled_ = true;
   wetype_config::WeTypeConfig config_;
+  bool defaultEnglish() const {
+    return *config_.input->defaultLanguage ==
+           wetype_config::DefaultLanguage::English;
+  }
+  std::string_view languageProgram(const InputContext &ic) const {
+    // An empty program is the shared mode, also used by unnamed contexts.
+    if (!*config_.input->rememberLanguagePerApp)
+      return {};
+    return ic.program();
+  }
+  bool isEnglish(const InputContext &ic) const {
+    const auto it = englishByProgram_.find(languageProgram(ic));
+    return it == englishByProgram_.end() ? defaultEnglish() : it->second;
+  }
   std::filesystem::path stateDirectory() const {
     const char *state = getenv("WETYPE_STATE_DIR"),
                *data = getenv("XDG_DATA_HOME"), *home = getenv("HOME");
@@ -505,6 +519,8 @@ class WeType : public InputMethodEngineV2 {
         wire::str(j.get(), "default_language") == "english"
             ? wetype_config::DefaultLanguage::English
             : wetype_config::DefaultLanguage::Chinese);
+    input->rememberLanguagePerApp.setValue(
+        boolSetting("remember_language_per_app", true));
     input->fuzzyNl.setValue(
         json_object_get_boolean(wire::get(j.get(), "fuzzy_nl")));
     input->fuzzyRl.setValue(
@@ -669,6 +685,8 @@ class WeType : public InputMethodEngineV2 {
                                   wetype_config::DefaultLanguage::English
                               ? "english"
                               : "chinese"));
+    wire::put(json.get(), "remember_language_per_app",
+              bool(*input.rememberLanguagePerApp));
     wire::put(json.get(), "fuzzy_nl", bool(*input.fuzzyNl));
     wire::put(json.get(), "fuzzy_rl", bool(*input.fuzzyRl));
     wire::put(json.get(), "fuzzy_hf", bool(*input.fuzzyHf));
@@ -1166,8 +1184,10 @@ class WeType : public InputMethodEngineV2 {
         s->symbolAutoState = 0;
         if (s->active) {
           ic->inputPanel().reset();
-          if (ic->hasFocus())
+          if (ic->hasFocus()) {
             panel(ic, s);
+            ic->updateUserInterface(UserInterfaceComponent::StatusArea);
+          }
         }
       }
   }
@@ -1498,10 +1518,7 @@ public:
           return new State(++nextId_, ic);
         }) {
     reloadSettings();
-    // Language mode is shared across applications; defaults apply only when
-    // the engine starts, not when an input context is activated again.
-    english_ = *config_.input->defaultLanguage ==
-               wetype_config::DefaultLanguage::English;
+    englishByProgram_.emplace("", defaultEnglish());
     instance_->inputContextManager().registerProperty("wetypexState",
                                                       &factory_);
     focusOut_ = instance_->watchEvent(
@@ -1562,18 +1579,18 @@ public:
     }
   }
   const Configuration *getConfig() const override { return &config_; }
-  std::string subMode(const InputMethodEntry &, InputContext &) override {
-    return english_ ? "英文" : "中文";
+  std::string subMode(const InputMethodEntry &, InputContext &ic) override {
+    return isEnglish(ic) ? "英文" : "中文";
   }
   std::string subModeLabelImpl(const InputMethodEntry &,
-                             InputContext &) override {
-    return english_ ? "英" : "中";
+                              InputContext &ic) override {
+    return isEnglish(ic) ? "英" : "中";
   }
   std::string subModeIconImpl(const InputMethodEntry &,
-                            InputContext &) override {
+                              InputContext &ic) override {
     return std::string(WETYPE_STATUS_ICON_DIR) +
-           (english_ ? "/fcitx5-wetypex-en-symbolic.svg"
-                     : "/fcitx5-wetypex-zh-symbolic.svg");
+           (isEnglish(ic) ? "/fcitx5-wetypex-en-symbolic.svg"
+                          : "/fcitx5-wetypex-zh-symbolic.svg");
   }
   const Configuration *
   getConfigForInputMethod(const InputMethodEntry &) const override {
@@ -1832,7 +1849,8 @@ public:
           clearDisplayState(s);
           ic->inputPanel().reset();
         }
-        english_ = !english_;
+        englishByProgram_.insert_or_assign(std::string(languageProgram(*ic)),
+                                           !isEnglish(*ic));
         s->symbolAutoState = 0;
         s->modifierCandidate = FcitxKey_None;
         if (commitPreedit)
@@ -1897,7 +1915,8 @@ public:
       e.filterAndAccept();
       return;
     }
-    if (!english_ && !s->preedit.empty() && !s->vMode &&
+    const bool english = isEnglish(*ic);
+    if (!english && !s->preedit.empty() && !s->vMode &&
         (key.check(FcitxKey_Delete, KeyState::Ctrl) ||
          key.check(FcitxKey_BackSpace, KeyState::Ctrl))) {
       auto candidates = ic->inputPanel().candidateList();
@@ -1944,7 +1963,7 @@ public:
         }
       }
     }
-    if (english_) {
+    if (english) {
       if (sym >= 0x20 && sym <= 0x7e) {
         const char ascii = char(sym);
         const auto *entry = punctuationEntry(ascii);
