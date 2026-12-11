@@ -18,10 +18,10 @@
 - **剪贴板同步保留 Wayland 输入焦点**由上游实现。没有可用的 data-control 协议时使用静默 XWayland 路径，读取失败就跳过该轮。
 - **预编辑和候选窗**使用上游的异步更新逻辑。旧 fork 的 `preedit_cursor_at_beginning` 开关已移除。本机由 dotfiles 中 Fcitx5 的 `preedit-anchor.patch` 固定外部候选窗位置，应用内光标仍可随拼写移动。
 - **状态图标、候选标签、每页默认数量和微信表情**采用上游的显示策略。每页候选默认 5 项，可在用户设置中修改。普通应用可使用 Unicode emoji，微信专用表情按应用识别。
-- **Nix 打包及原核安装**使用上游的 flake 和打包定义。dotfiles 直接引用 fork 的 flake 包输出。原核和词典由上游的设置工具按版本准备，插件通过 NixOS 系统配置安装。TLS 证书路径和 JSON UTF-8 校验也由上游实现。
+- **Nix 打包及原核安装**沿用上游 flake 的包输出。fork 的 Nix 包根据兼容清单直接获取官方 ZIP，校验并把原核、词典及配套资源放进 Nix store。dotfiles 直接引用该包，原核版本随 NixOS 配置更新和回滚。词库、配对和同步状态继续保存在用户目录。设置 `bundleOriginalRuntime = false` 可使用用户级原核安装。TLS 证书与 JSON UTF-8 校验由上游实现。
 
 ## 回归检查
 
 - `tests/fcitx_dbus_smoke.py` 在独立会话中验证实际加载的插件、中英文状态、D-Bus、裸按 Shift、tmux 前缀及生僻字分页。系统构建验证时用 `--fcitx` 指向同一系统闭包内的 Fcitx5。
 - `tests/backend_forget_smoke.py` 使用临时词库验证内置词恢复排序、自造词清除和重新学习、屏蔽列表及重启后的结果。
-- 两个脚本均使用 `--package` 和 `--runtime` 指定测试的系统包和已准备的原核。合并后检查 Nix 打包文件与选定上游基线的 Git 差异，并验证系统构建。
+- 两个脚本均用 `--package` 指定系统包。省略 `--runtime` 可在空白用户目录中验证 Nix 自带原核，指定 `--runtime` 可测试用户级原核。合并后验证系统构建和原核首次启动。

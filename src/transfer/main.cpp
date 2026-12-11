@@ -39,6 +39,10 @@ QString dataRoot() {
   return QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation) +
          QStringLiteral("/fcitx5-wetypex");
 }
+QString flurryRuntime(const QString &root) {
+  const auto runtime = qEnvironmentVariable("WETYPE_RUNTIME_DIR", root + "/runtime");
+  return qEnvironmentVariable("WETYPE_FLURRY_RUNTIME", runtime + "/flurry");
+}
 QString transferAsset(const QString &directory, const QString &name) {
   return QStandardPaths::locate(QStandardPaths::GenericDataLocation,
                                 QStringLiteral("fcitx5-wetypex/ui/") +
@@ -721,8 +725,7 @@ private:
       finishSession(QStringLiteral("输入法正在更新，请稍后重新连接"));
       return;
     }
-    const QString runtime = qEnvironmentVariable(
-        "WETYPE_FLURRY_RUNTIME", root + QStringLiteral("/runtime/flurry"));
+    const QString runtime = flurryRuntime(root);
     const QString host = qEnvironmentVariable(
         "WETYPE_ENGINE_HOST", QStringLiteral(WETYPE_ENGINE_HOST));
     const QString state = root + QStringLiteral("/state/transfer");
@@ -815,8 +818,7 @@ private:
     }
     session_.readAllStandardOutput();
     sessionOutput_.clear();
-    const QString runtime = qEnvironmentVariable(
-        "WETYPE_FLURRY_RUNTIME", root + QStringLiteral("/runtime/flurry"));
+    const QString runtime = flurryRuntime(root);
     const QString host = qEnvironmentVariable(
         "WETYPE_ENGINE_HOST", QStringLiteral(WETYPE_ENGINE_HOST));
     auto environment = session_.processEnvironment();

@@ -3427,6 +3427,10 @@ class WeType : public InputMethodEngineV2 {
     ic->updateUserInterface(UserInterfaceComponent::InputPanel);
   }
   bool pollRuntimeUpdate(uint64_t time) {
+    const auto *override = getenv("WETYPE_RUNTIME_DIR");
+    if (*WETYPE_SYSTEM_RUNTIME &&
+        (!override || !*override || std::string_view(override) == WETYPE_SYSTEM_RUNTIME))
+      return false;
     if (runtimePhase_ == RuntimePhase::Idle) {
       if (time < runtimePollAt_)
         return false;

@@ -225,6 +225,8 @@ target_compile_definitions(wetypex PRIVATE WETYPE_WECHAT_EMOTICONS="${CMAKE_INST
 target_link_libraries(wetypex PRIVATE PkgConfig::FONTCONFIG)
 target_compile_definitions(wetypex PRIVATE WETYPE_UPDATE="${CMAKE_INSTALL_FULL_BINDIR}/fcitx5-wetypex-update")
 target_compile_definitions(wetypex PRIVATE WETYPE_SETUP="${CMAKE_INSTALL_FULL_BINDIR}/fcitx5-wetypex-setup")
+set(WETYPE_SYSTEM_RUNTIME "" CACHE PATH "System-managed original runtime directory")
+target_compile_definitions(wetypex PRIVATE WETYPE_SYSTEM_RUNTIME="${WETYPE_SYSTEM_RUNTIME}")
 target_compile_options(wetypex PRIVATE -Wall -Wextra)
 
 include(cmake/VoiceProtocol.cmake)

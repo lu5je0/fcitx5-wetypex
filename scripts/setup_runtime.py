@@ -484,6 +484,20 @@ def main():
     target=args.runtime_dir or pathlib.Path(os.environ.get('WETYPE_RUNTIME_DIR',str(data/'fcitx5-wetypex/runtime')))
     from runtime_manager import RuntimeManager, digest as archive_digest, lock
     manager=RuntimeManager(data,target,validate_runtime,install_ui_resources,install_voice_resources,UI_REQUIRED)
+    system_runtime = os.environ.get('WETYPE_SYSTEM_RUNTIME')
+    managed_by_nix = bool(system_runtime and target.resolve() == pathlib.Path(system_runtime).resolve())
+
+    def runtime_status():
+        status = manager.status()
+        if managed_by_nix:
+            status.update(managed_by_nix=True, update_available=False, pending={}, history={})
+        return status
+
+    if managed_by_nix and not (args.status or args.check or args.activate_pending):
+        ap.error('the original runtime is managed by Nix; update or switch the NixOS system')
+    if managed_by_nix and args.activate_pending:
+        print(json.dumps(dict(changed=False, **runtime_status())))
+        return 0
     if args.background and not (args.update or args.rollback or args.cleanup):
         ap.error('--background requires --update, --rollback or --cleanup')
     global WORKER_STATUS, WORKER_FD
@@ -538,17 +552,18 @@ def main():
         print(json.dumps(verify_upgrade(manager,args.verify_upgrade_from,args.download),ensure_ascii=False,indent=2))
         return 0
     if args.status:
-        print(json.dumps(manager.status(),ensure_ascii=False,indent=2))
+        print(json.dumps(runtime_status(),ensure_ascii=False,indent=2))
         return 0
     if args.check:
         required=('image.macho','manifest.txt','symbols.txt','dicts.txt','resources/index.json','runtime.json',
                   'flurry/image.macho','flurry/manifest.txt','wxp2p/image.macho','wxp2p/manifest.txt')
         missing=[name for name in required if not (target/name).is_file()]
-        ui=data/'fcitx5-wetypex/ui'
+        ui=(target/'assets' if managed_by_nix else data)/'fcitx5-wetypex/ui'
         missing_ui=[name for name in UI_REQUIRED if not (ui/name).is_file()]
         ready,error=(False,'runtime files are incomplete') if missing else validate_runtime(target,transport_probe=args.transport)
-        report=dict(manager.status(),supported_runtime_version=manager.catalog['default'],
-                    runtime_version=manager.status()['current'],runtime_installed=not missing,
+        status=runtime_status()
+        report=dict(status,supported_runtime_version=manager.catalog['default'],
+                    runtime_version=status['current'],runtime_installed=not missing,
                     missing_runtime=missing,ui=str(ui),ui_installed=not missing_ui,
                     missing_ui=missing_ui,core_ready=ready,core_error=error,transport_checked=args.transport)
         print(json.dumps(report,ensure_ascii=False,indent=2))

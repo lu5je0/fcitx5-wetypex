@@ -9,6 +9,12 @@ while :; do
     break
   fi
   exec 8>&-
-  "@CMAKE_INSTALL_FULL_BINDIR@/fcitx5-wetypex-setup" --activate-pending >/dev/null || exit 78
+  if [ -n "${WETYPE_SYSTEM_RUNTIME:-}" ] && [ "${WETYPE_RUNTIME_DIR:-}" = "$WETYPE_SYSTEM_RUNTIME" ]; then
+    # A previous user-managed installation may have left a data transaction.
+    "@CMAKE_INSTALL_FULL_BINDIR@/fcitx5-wetypex-setup" --activate-pending \
+      --runtime-dir "$runtime_data/runtime" >/dev/null || exit 78
+  else
+    "@CMAKE_INSTALL_FULL_BINDIR@/fcitx5-wetypex-setup" --activate-pending >/dev/null || exit 78
+  fi
   test ! -f "$runtime_data/runtime-transaction.json" || exit 78
 done

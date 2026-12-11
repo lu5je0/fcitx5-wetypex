@@ -16,7 +16,7 @@
 | 便携归档 | `fcitx5-wetypex-<版本>-<修订>-linux-{x86_64,aarch64}.tar.zst` | 与标准 deb 相同的 `/usr` 布局 | 已自行准备依赖的系统 |
 | Nix flake | `packages.<system>.fcitx5-wetypex` | 跟随系统 Nixpkgs | NixOS 与使用 Nix 的系统 |
 
-`<版本>` 与默认原版输入核心版本一致，`<修订>` 是适配层的打包修订号。所有格式都只包含适配层；原版运行时在[首次设置](#首次设置)时下载到用户目录。
+`<版本>` 与默认原版输入核心版本一致，`<修订>` 是适配层的打包修订号。非 Nix 软件包包含适配层，原版运行时在[首次设置](#首次设置)时准备。本 fork 的 Nix 包在构建时准备原版运行时。
 
 ## Arch Linux
 
@@ -140,6 +140,7 @@ Nix 包支持通过 `.override` 调整以下参数：
 | `enableLayerShell` | `true` | 设为 `false` 时 V 快捷栏改用 Fcitx 原生候选菜单，V 模式功能保留。 |
 | `enableWeTypeTheme` | `true` | 设为 `false` 时隐藏皮肤和字号控件，WeTypeX 不再改写共用的 `classicui.conf`，由桌面主题统一管理。之前写入的皮肤设置需自行恢复。 |
 | `enableCompatibilityProvider` | `false` | 设为 `true` 时只把当前架构的 QEMU 用户态模拟器加入闭包，用于缺少原版所需指令的 x86-64 或 ARM64 CPU，见 [CPU 指令集与兼容执行](architecture.md#cpu-指令集与兼容执行)。 |
+| `bundleOriginalRuntime` | `true` | 构建时从官方地址下载兼容清单指定的 ZIP，并把原版核心、词典和资源放入 Nix store。设为 `false` 时使用用户级运行时安装。 |
 | `defaultSettings` | `{ }` | Nix 属性集，键名沿用 `wetypex.json`，仅在偏好文件不存在时写入首次默认值。 |
 
 示例：
@@ -162,7 +163,7 @@ Nix 包支持通过 `.override` 调整以下参数：
 
 ### Nix 下的更新
 
-Nix 包的安装路径、动态库、证书、DNS 配置、时区数据和 Bubblewrap 沙箱均已适配 Nix store。适配层由 flake 锁文件管理：更新 input 后重新构建系统即可升级，内置的适配层软件包更新器在 Nix 构建中关闭。用户目录中的原版运行时照常通过 `fcitx5-wetypex-setup` 和设置界面更新，见[运行时更新、回退与清理](runtime-updates.md)。
+Nix 包的安装路径、动态库、证书、DNS 配置、时区数据和 Bubblewrap 沙箱均已适配 Nix store。适配层由 flake 锁文件管理：更新 input 后重新构建系统即可升级，内置的适配层软件包更新器在 Nix 构建中关闭。默认的 Nix 原核跟随软件包一起更新，切换到旧系统代也会使用该系统代的原核。新账号可直接使用，个人词库和配对资料仍保存在用户目录。采用用户级运行时的构建可通过 `fcitx5-wetypex-setup` 和设置界面更新，见[运行时更新、回退与清理](runtime-updates.md)。
 
 在源码仓库中可运行 `nix build .#fcitx5-wetypex` 单独构建。`nix flake check` 和 CI 在 x86-64 与 ARM64 上构建默认、全关闭、仅语音、仅 AI 四种组合。正式源码压缩包也包含 `flake.nix`、`flake.lock` 和 `nix/`。
 
@@ -190,7 +191,7 @@ sudo cmake --install build
 
 ## 首次设置
 
-软件包安装完成时会在终端打印以下步骤，并链接到本文。请以日常使用输入法的用户身份（不使用 `sudo`）准备原版运行时：
+使用自带原核的 Nix 包时，重启 Fcitx5 后即可启用 WeTypeX。其他安装方式请以日常使用输入法的用户身份准备原版运行时：
 
 ```bash
 fcitx5-wetypex-setup --download --accept-upstream-license

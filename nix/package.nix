@@ -4,6 +4,8 @@
   fetchFromGitHub,
   writeText,
   symlinkJoin,
+  callPackage,
+  makeWrapper,
   cmake,
   ninja,
   rustc,
@@ -37,6 +39,7 @@
   enableLayerShell ? true,
   enableWeTypeTheme ? true,
   enableCompatibilityProvider ? false,
+  bundleOriginalRuntime ? true,
   defaultSettings ? { },
 }:
 
@@ -44,6 +47,7 @@ assert lib.assertMsg (builtins.isAttrs defaultSettings)
   "WeTypeX defaultSettings must be an attribute set";
 assert lib.assertMsg (builtins.all builtins.isBool [
   enableAI enableVoice enableLayerShell enableWeTypeTheme enableCompatibilityProvider
+  bundleOriginalRuntime
 ]) "WeTypeX feature switches must be booleans";
 
 let
@@ -75,6 +79,8 @@ let
     ps.fonttools
     ps.pillow
   ]);
+  originalRuntime = callPackage ./original-runtime.nix { };
+  systemRuntime = if bundleOriginalRuntime then "${originalRuntime}/runtime" else "";
   defaultSettingsJSON = builtins.toJSON defaultSettings;
   defaultSettingsFile =
     assert lib.assertMsg (builtins.stringLength defaultSettingsJSON <= 16384)
@@ -133,7 +139,8 @@ stdenv.mkDerivation {
     kdePackages.extra-cmake-modules
     kdePackages.wrapQtAppsHook
     python
-  ] ++ lib.optional enableVoice rustc;
+  ] ++ lib.optional enableVoice rustc
+    ++ lib.optional bundleOriginalRuntime makeWrapper;
 
   buildInputs = [
     fcitx5
@@ -178,6 +185,9 @@ stdenv.mkDerivation {
     qtWrapperArgs+=(--prefix PATH : '${runtimePath}'
       --set-default TZDIR '${tzdata}/share/zoneinfo'
       --set-default SSL_CERT_FILE '${cacert}/etc/ssl/certs/ca-bundle.crt')
+    ${lib.optionalString bundleOriginalRuntime ''
+      qtWrapperArgs+=(--prefix XDG_DATA_DIRS : "$out/share")
+    ''}
   '';
 
   cmakeFlags = [
@@ -190,6 +200,7 @@ stdenv.mkDerivation {
     "-DWETYPE_ENABLE_AI=${lib.boolToString enableAI}"
     "-DWETYPE_ENABLE_VOICE=${lib.boolToString enableVoice}"
     "-DWETYPE_DEFAULT_SETTINGS_FILE=${defaultSettingsFile}"
+    "-DWETYPE_SYSTEM_RUNTIME=${systemRuntime}"
     "-DWETYPE_BUNDLED_CURL=OFF"
     "-DWETYPE_CLANGXX=${llvmPackages.libcxxStdenv.cc}/bin/clang++"
   ] ++ lib.optionals arm64 [
@@ -218,7 +229,26 @@ stdenv.mkDerivation {
 
   postInstall = ''
     install -Dm444 ${defaultSettingsFile} "$out/share/fcitx5-wetypex/default-settings.json"
+    ${lib.optionalString bundleOriginalRuntime ''
+      assets="${systemRuntime}/assets"
+      ln -s "$assets/fcitx5-wetypex/ui" "$out/share/fcitx5-wetypex/ui"
+      mkdir -p "$out/share/fonts/truetype"
+      ln -s "$assets/fonts/fcitx5-wetypex-wechat.ttf" "$out/share/fonts/truetype/"
+    ''}
   '';
+
+  postFixup = lib.optionalString bundleOriginalRuntime ''
+    for tool in backend account ai setup voice transfer settings update; do
+      program="$out/bin/fcitx5-wetypex-$tool"
+      if [[ -x "$program" ]]; then
+        wrapProgram "$program" \
+          --set WETYPE_SYSTEM_RUNTIME '${systemRuntime}' \
+          --set-default WETYPE_RUNTIME_DIR '${systemRuntime}'
+      fi
+    done
+  '';
+
+  passthru = lib.optionalAttrs bundleOriginalRuntime { inherit originalRuntime; };
 
   nativeInstallCheckInputs = [ desktop-file-utils ];
   doInstallCheck = true;
@@ -229,6 +259,14 @@ stdenv.mkDerivation {
     test -f "$out/share/fcitx5/inputmethod/wetypex.conf"
     desktop-file-validate "$out/share/applications/fcitx5-wetypex-settings.desktop"
     "$out/bin/fcitx5-wetypex-setup" --help >/dev/null
+    ${lib.optionalString bundleOriginalRuntime ''
+      test -r '${systemRuntime}/manifest.txt'
+      test -r '${systemRuntime}/flurry/manifest.txt'
+      test -r '${systemRuntime}/wxp2p/manifest.txt'
+      test -r '${systemRuntime}/resources/index.json'
+      test -r "$out/share/fcitx5-wetypex/ui/icons/input.svg"
+      test -r "$out/share/fonts/truetype/fcitx5-wetypex-wechat.ttf"
+    ''}
     # Load the transport without an account, graphical session, or network I/O.
     "$out/bin/fcitx5-wetypex-account" network-info > network-info.json
     ${python}/bin/python3 -c \

@@ -224,7 +224,7 @@ def exercise(fcitx, shared, package):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--package", type=Path, required=True)
-    parser.add_argument("--runtime", type=Path, required=True)
+    parser.add_argument("--runtime", type=Path)
     parser.add_argument("--fcitx", default="fcitx5")
     parser.add_argument("--shared", action="store_true")
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
@@ -252,10 +252,11 @@ def main():
                    "DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "XAUTHORITY")}
         env.update(HOME=str(root), XDG_CONFIG_HOME=str(root / "config"),
                    XDG_DATA_HOME=str(root / "data"), XDG_CACHE_HOME=str(root / "cache"),
-                   WETYPE_RUNTIME_DIR=str(args.runtime.resolve()),
                    FCITX_ADDON_DIRS=os.pathsep.join(filter(None, (
                        str(package / "lib/fcitx5"), env.get("FCITX_ADDON_DIRS")))),
                    XDG_DATA_DIRS=f"{package}/share:{os.environ.get('XDG_DATA_DIRS', '/usr/share')}")
+        if args.runtime:
+            env["WETYPE_RUNTIME_DIR"] = str(args.runtime.resolve())
         subprocess.run(["dbus-run-session", "--", sys.executable,
                         str(Path(__file__).resolve()), *sys.argv[1:], "--worker"],
                        env=env, timeout=60, check=True)

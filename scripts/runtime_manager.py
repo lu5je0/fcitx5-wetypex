@@ -782,6 +782,18 @@ class RuntimeManager:
                 raise ValueError('original dictionary checksum mismatch')
         (work / 'dicts.txt').write_text(''.join(f"{r['type']} {r['version']} {r['name']}\n" for r in rows if not r['is_cell']))
 
+    def prepare_runtime(self, work, profile, download=False):
+        """Extract and verify the immutable components of a runtime."""
+        components = {}
+        for name in ('engine', 'flurry', 'wxp2p'):
+            parents = [work] + ([work / 'flurry'] if name == 'wxp2p' else [])
+            components[name] = self.prepare_component(work, name, profile, download, parents)
+        self.prepare_dictionaries(work, profile, download)
+        self.prepare_assets(work, profile, download)
+        return dict(version=profile['version'], architecture=self.arch, protocol=1,
+                    abi=profile['abi'], data_compatibility=profile.get('data_compatibility'),
+                    preparation=self.preparation(), components=components)
+
     def stage(self, version=None, archive=None, download=False):
         with lock(self.setup_lock), lock(self.cache_lock, exclusive=False):
             if self.journal.exists():
@@ -810,18 +822,9 @@ class RuntimeManager:
                 with tempfile.TemporaryDirectory(prefix='.prepare-', dir=self.store) as directory:
                     work = Path(directory) / 'runtime'
                     work.mkdir(mode=0o700)
-                    components = {}
-                    for component in ('engine', 'flurry', 'wxp2p'):
-                        parents = [work] + ([work / 'flurry'] if component == 'wxp2p' else [])
-                        components[component] = self.prepare_component(work, component, profile, download, parents)
-                    self.prepare_dictionaries(work, profile, download)
-                    self.prepare_assets(work, profile, download)
-                    atomic_json(work / 'runtime.json', dict(version=profile['version'],
-                                architecture=self.arch, protocol=1, abi=profile['abi'],
-                                data_compatibility=profile.get('data_compatibility'),
-                                preparation=self.preparation(),
-                                owner=self.owner,
-                                generation=generation_id, components=components))
+                    atomic_json(work / 'runtime.json', dict(
+                        self.prepare_runtime(work, profile, download),
+                        owner=self.owner, generation=generation_id))
                     ready, error = self.validator(work)
                     if not ready:
                         raise ValueError(error)

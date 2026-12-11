@@ -367,7 +367,8 @@ class Backend:
                     '--setenv', 'WETYPE_IDENTITY_FILE', '/work/identity.json',
                     '--setenv', 'WETYPE_DEVICE_MODEL', 'LINUX',
                     '--setenv', 'WETYPE_NETWORK_LIVE', '1']
-        vad = Path(os.environ.get('WETYPE_VAD_DIR', DATA / 'fcitx5-wetypex/voice/vad'))
+        vad_data = RUNTIME / 'assets' if str(RUNTIME) == os.environ.get('WETYPE_SYSTEM_RUNTIME') else DATA
+        vad = Path(os.environ.get('WETYPE_VAD_DIR', vad_data / 'fcitx5-wetypex/voice/vad'))
         if vad.is_dir():
             command += ['--ro-bind', str(vad), '/voice-vad', '--setenv', 'WETYPE_VAD_DIR', '/voice-vad']
         command += ['/support/wetypex-engine-host', '/input', 'voice-service']

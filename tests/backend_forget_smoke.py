@@ -1,6 +1,7 @@
 """Verify native candidate blocking and learning reset in disposable stores.
 
-Run with python3 tests/backend_forget_smoke.py --package ./result --runtime /path/to/runtime.
+Run with python3 tests/backend_forget_smoke.py --package ./result.
+Pass --runtime /path/to/runtime for a package without a bundled core.
 """
 
 import argparse
@@ -16,8 +17,10 @@ class Backend:
     def __init__(self, package, runtime, root):
         env = {k: v for k, v in os.environ.items() if not k.startswith("WETYPE_")}
         env.update(HOME=str(root), XDG_CONFIG_HOME=str(root / "config"),
-                   XDG_DATA_HOME=str(root / "data"), WETYPE_RUNTIME_DIR=str(runtime),
+                   XDG_DATA_HOME=str(root / "data"),
                    WETYPE_STATE_DIR=str(root / "state"), WETYPE_DEBUG="1")
+        if runtime:
+            env["WETYPE_RUNTIME_DIR"] = str(runtime)
         self.log = tempfile.TemporaryFile(mode="w+")
         self.process = subprocess.Popen(
             [str(package / "bin/fcitx5-wetypex-backend")], env=env, text=True,
@@ -175,9 +178,9 @@ def check_learning_reset(package, runtime):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--package", type=Path, required=True)
-    parser.add_argument("--runtime", type=Path, required=True)
+    parser.add_argument("--runtime", type=Path)
     args = parser.parse_args()
-    runtime = args.runtime.resolve()
+    runtime = args.runtime.resolve() if args.runtime else None
     package = args.package.resolve()
     check_block_list(package, runtime)
     check_learning_reset(package, runtime)

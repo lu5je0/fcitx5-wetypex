@@ -2176,6 +2176,8 @@ int main(int argc, char **argv) {
   const auto runtimeRoot = QStandardPaths::writableLocation(
       QStandardPaths::GenericDataLocation) + "/fcitx5-wetypex";
   const auto runtimePath = qEnvironmentVariable("WETYPE_RUNTIME_DIR", runtimeRoot + "/runtime");
+  const bool managedByNix = qEnvironmentVariableIsSet("WETYPE_SYSTEM_RUNTIME") &&
+                            runtimePath == qEnvironmentVariable("WETYPE_SYSTEM_RUNTIME");
   const auto supportedRuntime = readJsonObject(QStringLiteral(WETYPE_RUNTIME_PROFILES))
                                     .value("default").toString();
   auto *runtimeVersion = new QLabel;
@@ -2192,6 +2194,10 @@ int main(int argc, char **argv) {
   auto refreshRuntime = [=] {
     const auto current = readJsonObject(runtimePath + "/runtime.json")
                              .value("version").toString();
+    if (managedByNix) {
+      runtimeVersion->setText("原版核心：" + current + " · 由 Nix 管理");
+      return;
+    }
     const auto pending = readJsonObject(runtimeRoot + "/runtime-pending.json");
     const auto history = readJsonObject(runtimeRoot + "/runtime-history.json");
     const auto operation = readJsonObject(runtimeRoot + "/runtime-operation.json");
@@ -2274,6 +2280,9 @@ int main(int argc, char **argv) {
   runtimeButtons->addWidget(runtimeRollback);
   runtimeButtons->addWidget(runtimeCleanup);
   about.body->addLayout(runtimeButtons);
+  runtimeUpdate->setVisible(!managedByNix);
+  runtimeRollback->setVisible(!managedByNix);
+  runtimeCleanup->setVisible(!managedByNix);
   auto *runtimeTimer = new QTimer(&window);
   QObject::connect(runtimeTimer, &QTimer::timeout, refreshRuntime);
   runtimeTimer->start(1500);
