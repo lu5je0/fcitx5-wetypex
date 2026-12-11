@@ -531,6 +531,24 @@ def worker():
             if first_english:
                 press(0xffe1)
             check_status("中", "zh")
+
+            language = dbus.Interface(
+                bus.get_object("org.fcitx.Fcitx5", "/wetypex"),
+                "org.fcitx.Fcitx.WeTypeX1",
+            )
+            assert not language.IsAsciiMode()
+            assert press(ord("n"))
+            pump()
+            commit_count = len(commits)
+            language.SetAsciiMode(True)
+            language.SetAsciiMode(True)
+            assert language.IsAsciiMode() and len(commits) == commit_count
+            assert controller.CurrentInputMethod() == "wetypex"
+            check_language(True, "D-Bus did not make WeTypeX pass English through")
+            press(0xffe1)
+            assert not language.IsAsciiMode(), "Shift did not switch back to Chinese"
+            check_status("中", "zh")
+
             # Single-character fallbacks after rank 50 must remain reachable
             # through the UI, including after phrase candidates for yixuan.
             for spelling, target in (("yi", "羿"), ("yixuan", "翊"), ("ji", "齑")):

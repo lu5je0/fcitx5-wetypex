@@ -22,6 +22,21 @@ ${XDG_CONFIG_HOME:-$HOME/.config}/fcitx5/wetypex.json
 “微信表情文字”默认关闭；手动开启后，原版核心会优先推荐 `[破涕为笑]`
 等微信专用文字标记，适合需要这些标记的聊天场景。
 
+### 通过 D-Bus 切换中英文
+
+WeTypeX 在 Fcitx5 会话总线上提供 `/wetypex` 对象，接口名为
+`org.fcitx.Fcitx.WeTypeX1`。接口读写最近使用 WeTypeX 的输入上下文所对应的
+语言状态。按应用记忆开启时，更新该应用的状态，否则更新共享状态。
+
+```sh
+busctl --user call org.fcitx.Fcitx5 /wetypex org.fcitx.Fcitx.WeTypeX1 IsAsciiMode
+busctl --user call org.fcitx.Fcitx5 /wetypex org.fcitx.Fcitx.WeTypeX1 SetAsciiMode b true
+```
+
+`true` 表示英文，`false` 表示中文。实际切换时清理当前组字，WeTypeX 保持激活，
+仍可用 `Shift` 切换。最近的输入上下文未使用 WeTypeX 时，调用返回
+`org.fcitx.Fcitx.WeTypeX1.NoInputContext`。
+
 ## 模糊音设置
 
 运行 `fcitx5-wetypex-settings`，在“输入”页面找到“模糊拼音”，点击“设置...”后分别勾选需要的音组。也可以在 Fcitx5 配置工具中选中 WeTypeX，打开其配置页。默认 19 组全部关闭，图形设置保存后会自动重载插件。

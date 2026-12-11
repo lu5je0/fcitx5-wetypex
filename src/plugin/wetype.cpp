@@ -4,7 +4,10 @@
 #include <cerrno>
 #include <clipboard_public.h>
 #include <csignal>
+#include <dbus_public.h>
 #include <fcitx-utils/capabilityflags.h>
+#include <fcitx-utils/dbus/bus.h>
+#include <fcitx-utils/dbus/objectvtable.h>
 #include <fcitx-utils/event.h>
 #include <fcitx-utils/key.h>
 #include <fcitx-utils/keysym.h>
@@ -257,7 +260,32 @@ public:
   bool forget(InputContext *ic, bool block) const;
 };
 class WeType : public InputMethodEngineV2 {
+  class LanguageService : public fcitx::dbus::ObjectVTable<LanguageService> {
+  public:
+    explicit LanguageService(WeType &engine) : engine_(engine) {}
+
+  private:
+    void setAsciiMode(bool ascii) {
+      auto *ic = engine_.languageContext();
+      if (engine_.isEnglish(*ic) == ascii)
+        return;
+      engine_.resetComposition(ic);
+      engine_.setLanguage(ic, engine_.state(ic), ascii);
+      ic->updateUserInterface(UserInterfaceComponent::StatusArea);
+    }
+    bool isAsciiMode() {
+      return engine_.isEnglish(*engine_.languageContext());
+    }
+
+    FCITX_OBJECT_VTABLE_METHOD(setAsciiMode, "SetAsciiMode", "b", "");
+    FCITX_OBJECT_VTABLE_METHOD(isAsciiMode, "IsAsciiMode", "", "b");
+
+    WeType &engine_;
+  };
+
   Instance *instance_;
+  FCITX_ADDON_DEPENDENCY_LOADER(dbus, instance_->addonManager());
+  LanguageService languageService_{*this};
   uint64_t nextId_ = 0;
   FactoryFor<State> factory_;
   SimpleAction settingsAction_;
@@ -329,6 +357,20 @@ class WeType : public InputMethodEngineV2 {
   bool isEnglish(const InputContext &ic) const {
     const auto it = englishByProgram_.find(languageProgram(ic));
     return it == englishByProgram_.end() ? defaultEnglish() : it->second;
+  }
+  InputContext *languageContext() {
+    auto *ic = instance_->mostRecentInputContext();
+    if (!ic || instance_->inputMethod(ic) != "wetypex")
+      throw fcitx::dbus::MethodCallError(
+          "org.fcitx.Fcitx.WeTypeX1.NoInputContext",
+          "The most recent input context is not using WeTypeX.");
+    return ic;
+  }
+  void setLanguage(InputContext *ic, State *s, bool english) {
+    englishByProgram_.insert_or_assign(std::string(languageProgram(*ic)),
+                                       english);
+    s->symbolAutoState = 0;
+    s->modifierCandidate = FcitxKey_None;
   }
   std::filesystem::path stateDirectory() const {
     const char *state = getenv("WETYPE_STATE_DIR"),
@@ -1513,6 +1555,31 @@ class WeType : public InputMethodEngineV2 {
     }
   }
 
+  void resetComposition(InputContext *ic) {
+    auto *s = state(ic);
+    if (vModeSession_ == s->id)
+      stopVModeWindow();
+    s->selectionPending = false;
+    s->tmuxPrefixPending = false;
+    s->forwardedKey = FcitxKey_None;
+    s->deferredKeys.clear();
+    ++s->epoch;
+    s->preedit.clear();
+    s->cursor = 0;
+    clearDisplayState(s);
+    s->pendingPairKey = 0;
+    s->pendingPairRight.clear();
+    s->symbolAutoState = 0;
+    s->vMode = false;
+    s->cloudPollUntil = 0;
+    ic->inputPanel().reset();
+    s->publishedPreedit = Text();
+    if (child_ > 0)
+      send(ic, "reset");
+    ic->updatePreedit();
+    ic->updateUserInterface(UserInterfaceComponent::InputPanel);
+  }
+
 public:
   explicit WeType(Instance *instance)
       : instance_(instance), factory_([this](InputContext &ic) {
@@ -1530,6 +1597,11 @@ public:
           s->tmuxPrefixPending = false;
           s->forwardedKey = FcitxKey_None;
         });
+    if (auto *addon = dbus()) {
+      if (auto *bus = addon->call<IDBusModule::bus>())
+        bus->addObjectVTable("/wetypex", "org.fcitx.Fcitx.WeTypeX1",
+                             languageService_);
+    }
     settingsAction_.setShortText("WeTypeX 设置");
     settingsAction_.setIcon(WETYPE_ICON);
     settingsAction_.registerAction("wetypex-settings",
@@ -1655,29 +1727,7 @@ public:
     send(ic, "open");
   }
   void reset(const InputMethodEntry &, InputContextEvent &e) override {
-    auto *ic = e.inputContext();
-    auto *s = state(ic);
-    if (vModeSession_ == s->id)
-      stopVModeWindow();
-    s->selectionPending = false;
-    s->tmuxPrefixPending = false;
-    s->forwardedKey = FcitxKey_None;
-    s->deferredKeys.clear();
-    ++s->epoch;
-    s->preedit.clear();
-    s->cursor = 0;
-    clearDisplayState(s);
-    s->pendingPairKey = 0;
-    s->pendingPairRight.clear();
-    s->symbolAutoState = 0;
-    s->vMode = false;
-    s->cloudPollUntil = 0;
-    ic->inputPanel().reset();
-    s->publishedPreedit = Text();
-    if (child_ > 0)
-      send(ic, "reset");
-    ic->updatePreedit();
-    ic->updateUserInterface(UserInterfaceComponent::InputPanel);
+    resetComposition(e.inputContext());
   }
   void deactivate(const InputMethodEntry &entry,
                   InputContextEvent &e) override {
@@ -1850,10 +1900,7 @@ public:
           clearDisplayState(s);
           ic->inputPanel().reset();
         }
-        englishByProgram_.insert_or_assign(std::string(languageProgram(*ic)),
-                                           !isEnglish(*ic));
-        s->symbolAutoState = 0;
-        s->modifierCandidate = FcitxKey_None;
+        setLanguage(ic, s, !isEnglish(*ic));
         if (commitPreedit)
           ic->updateUserInterface(UserInterfaceComponent::InputPanel);
         else
