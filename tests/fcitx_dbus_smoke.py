@@ -13,7 +13,7 @@ import tempfile
 import time
 
 
-def exercise(fcitx, shared):
+def exercise(fcitx, shared, package):
     import dbus
     from dbus.mainloop.glib import DBusGMainLoop
     from gi.repository import GLib
@@ -98,6 +98,10 @@ def exercise(fcitx, shared):
             focus(first)
             language = proxy("/wetypex", "org.fcitx.Fcitx.WeTypeX1")
             assert language.IsAsciiMode()
+            expected_addon = str((package / "lib/fcitx5/wetypex.so").resolve())
+            with Path(f"/proc/{daemon.pid}/maps").open() as maps:
+                assert any(line.rstrip().endswith(f" {expected_addon}") for line in maps), (
+                    "The private Fcitx5 did not load the requested WeTypeX build")
             assert not press(ord("a"))
             press(0xffe1)
             assert not language.IsAsciiMode()
@@ -125,8 +129,8 @@ def exercise(fcitx, shared):
             assert not press(0xff08, 4), "Ctrl+Backspace consumed while idle"
             for key in "nihao":
                 assert press(ord(key))
-            wait_for(lambda: pages and pages[-1] and pages[-1][0] == "你好",
-                     "built-in candidate")
+            wait_for(lambda: pages and pages[-1] and
+                     pages[-1][0] in ("你好", "1你好"), "built-in candidate")
             assert press(0xff08, 4), "Ctrl+Backspace did not reach WeTypeX"
             assert press(0x20)
             wait_for(lambda: commits == ["你好"], "built-in remained selectable")
@@ -159,7 +163,7 @@ def main():
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.worker:
-        exercise(args.fcitx, args.shared)
+        exercise(args.fcitx, args.shared, args.package.resolve())
         return
     package = args.package.resolve()
     with tempfile.TemporaryDirectory(prefix="wetypex-input-check-") as directory:

@@ -4623,6 +4623,9 @@ private:
     s->selectionPending = false;
     s->deferredKeys.clear();
     ++s->epoch;
+    // Replies for canceled keys belong to the previous epoch. In particular,
+    // switching language next must not queue a raw commit for those keys.
+    s->inputSeq = s->applied;
     s->initialPanelDeadline = 0;
     s->numericPreview.clear();
     s->preedit.clear();
