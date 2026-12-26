@@ -136,6 +136,8 @@ def _x11_environment(environment):
         return None
     candidate = dict(environment)
     candidate["QT_QPA_PLATFORM"] = "xcb"
+    # The headless helper needs no desktop theme or portal Settings.ReadAll.
+    candidate["QT_QPA_PLATFORMTHEME"] = "generic"
     probe = clipboard_command([clipboard_helper, "--read-image"], candidate)
     # 0 means an image was read, 1 means the clipboard held no image; both
     # prove the platform plugin connected. Anything else means it aborted.

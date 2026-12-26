@@ -13,7 +13,7 @@ functions = ast.parse(source.read_text())
 functions.body = [
     node for node in functions.body
     if isinstance(node, ast.FunctionDef)
-    and node.name in {"_local_clipboard_silently", "local_clipboard"}
+    and node.name in {"_x11_environment", "_local_clipboard_silently", "local_clipboard"}
 ]
 
 
@@ -25,7 +25,8 @@ class ClipboardRoutingTest(unittest.TestCase):
             "clipboard_helper": "clipboard-helper",
             "wl_paste": "wl-paste",
             "surface_required": Mock(return_value=True),
-            "_x11_environment": Mock(return_value={"QT_QPA_PLATFORM": "xcb"}),
+            "_x11_environment_probed": True,
+            "_x11_environment_cache": {"QT_QPA_PLATFORM": "xcb"},
             "clipboard_command": self.command,
         }
         exec(compile(functions, str(source), "exec"), self.namespace)
@@ -47,9 +48,32 @@ class ClipboardRoutingTest(unittest.TestCase):
                 self.assertEqual(self.command.call_count, 2)
 
     def test_unavailable_x11_skips_poll(self):
-        self.namespace["_x11_environment"].return_value = None
+        self.namespace["_x11_environment_cache"] = None
         self.assertIsNone(self.read())
         self.command.assert_not_called()
+
+    def test_x11_probe_and_reads_skip_desktop_theme(self):
+        self.namespace["_x11_environment_probed"] = False
+        self.namespace["os"] = Mock()
+        self.namespace["os"].access.return_value = True
+        desktop = {"DISPLAY": ":1", "XAUTHORITY": "/fake/auth",
+                   "QT_QPA_PLATFORM": "wayland", "QT_QPA_PLATFORMTHEME": "gnome"}
+        helper = dict(desktop, QT_QPA_PLATFORM="xcb", QT_QPA_PLATFORMTHEME="generic")
+        replies = iter([self.result(1), self.result(1), self.result(output=b"text"),
+                        self.result(output=b"image")])
+
+        def run(arguments, environment):
+            self.assertEqual(environment, helper)
+            return next(replies)
+
+        self.command.side_effect = run
+        read = self.namespace["local_clipboard"]
+        self.assertEqual(read(desktop)[:2], ("text", b"text"))
+        self.assertEqual(read(desktop)[:2], ("image", b"image"))
+        self.assertEqual([call.args[0][1] for call in self.command.call_args_list],
+                         ["--read-image", "--read-image", "--read-text", "--read-image"])
+        self.assertEqual(desktop["QT_QPA_PLATFORMTHEME"], "gnome")
+        self.assertEqual(desktop["QT_QPA_PLATFORM"], "wayland")
 
     def test_helper_failure_never_falls_back_to_wayland(self):
         for failed in (None, self.result(2), self.result(-6)):
