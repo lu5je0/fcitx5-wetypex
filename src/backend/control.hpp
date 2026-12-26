@@ -11,6 +11,7 @@
 #include <map>
 #include <poll.h>
 #include <string>
+#include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -22,6 +23,7 @@ class ServiceTransport {
     uint64_t active = 0;
   };
   int server_ = -1;
+  const int wake_;
   std::map<int, Peer> peers_;
   std::string input_;
   std::deque<std::pair<int, std::string>> ready_;
@@ -49,7 +51,8 @@ class ServiceTransport {
   }
 
 public:
-  ServiceTransport() {
+  explicit ServiceTransport(bool enableWake)
+      : wake_(enableWake ? eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC) : -1) {
     server_ = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     sockaddr_un address{};
     address.sun_family = AF_UNIX;
@@ -67,6 +70,8 @@ public:
     }
   }
   ~ServiceTransport() {
+    if (wake_ >= 0)
+      close(wake_);
     for (auto &[fd, p] : peers_)
       close(fd);
     if (server_ >= 0) {
@@ -74,9 +79,21 @@ public:
       unlink("/work/control.sock");
     }
   }
-  bool next(std::string &line, int &source) {
+  // Called from the engine callback. The service thread remains the only
+  // writer to the client, even when several sessions wake it at once.
+  void wake() const {
+    if (wake_ < 0)
+      return;
+    while (eventfd_write(wake_, 1) < 0 && errno == EINTR) {
+    }
+    // EAGAIN means a wakeup is already pending.
+  }
+  template <typename OnWake>
+  bool next(std::string &line, int &source, OnWake onWake) {
     while (ready_.empty()) {
       std::vector<pollfd> fds = {{STDIN_FILENO, POLLIN, 0}};
+      if (wake_ >= 0)
+        fds.push_back({wake_, POLLIN, 0});
       if (server_ >= 0)
         fds.push_back({server_, POLLIN, 0});
       for (auto &[fd, p] : peers_)
@@ -89,6 +106,12 @@ public:
         return false;
       }
       for (auto &f : fds) {
+        if (f.fd == wake_) {
+          eventfd_t count;
+          if ((f.revents & POLLIN) && eventfd_read(wake_, &count) == 0)
+            onWake();
+          continue;
+        }
         if (f.fd == server_) {
           if (f.revents & POLLIN) {
             int peer = accept4(server_, nullptr, nullptr,

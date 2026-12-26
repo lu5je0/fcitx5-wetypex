@@ -2,6 +2,7 @@
 
 Requires fcitx5, dbus-run-session, dbus-python and PyGObject. Run with
 python3 tests/fcitx_dbus_smoke.py --package ./result [--kimpanel] [--no-context-prediction].
+Use --cloud-events to exercise unsolicited replies with a local test backend.
 """
 
 import argparse
@@ -35,6 +36,7 @@ def worker():
     default_english = os.environ["WETYPEX_TEST_DEFAULT_ENGLISH"] == "1"
     shared_language = os.environ["WETYPEX_TEST_SHARED_LANGUAGE"] == "1"
     context_prediction = os.environ["WETYPEX_TEST_CONTEXT_PREDICTION"] == "1"
+    cloud_events = os.environ["WETYPEX_TEST_CLOUD_EVENTS"] == "1"
     updates, preedits, commits, visible, properties = [], [], [], [], []
     client_preedits, panel_preedits, panel_cursors, spots = [], [], [], []
     client_preedit_formats = []
@@ -82,7 +84,9 @@ def worker():
             pump()
 
     with tempfile.TemporaryFile(mode="w+") as log:
-        addons = "keyboard,clipboard,dbus,dbusfrontend,wetypex"
+        addons = "keyboard,dbus,dbusfrontend,wetypex"
+        if not cloud_events:
+            addons += ",clipboard"
         if kimpanel:
             addons += ",kimpanel"
         daemon = subprocess.Popen(
@@ -150,7 +154,8 @@ def worker():
             controller.Activate()
             controller.SetCurrentIM("wetypex")
             assert controller.CurrentInputMethod() == "wetypex"
-            pump(2)
+            if not cloud_events:
+                pump(2)
             if kimpanel:
                 assert controller.CurrentUI() == "kimpanel"
 
@@ -186,6 +191,11 @@ def worker():
                 consumed = key(sym, states)
                 key(sym, states, release=True)
                 return consumed
+
+            if cloud_events:
+                from cloud_events import check_cloud_events
+                check_cloud_events(ic, press, pump, wait_for, updates, commits, preedits)
+                return
 
             def prefix():
                 assert not press(ord("b"), 4), "Ctrl+b was consumed"
@@ -663,6 +673,8 @@ def main():
     parser.add_argument("--package", type=Path)
     parser.add_argument("--fcitx", default=shutil.which("fcitx5"))
     parser.add_argument("--kimpanel", action="store_true")
+    parser.add_argument("--cloud-events", action="store_true",
+                        help="test cloud notifications with an isolated fake backend")
     parser.add_argument("--follow-cursor", action="store_true")
     parser.add_argument("--no-inline-preedit", action="store_true")
     parser.add_argument("--text-icon", action="store_true")
@@ -678,6 +690,8 @@ def main():
         return
     if not args.package or not args.fcitx:
         parser.error("--package and a working fcitx5 executable are required")
+    if args.cloud_events and (args.kimpanel or args.no_inline_preedit or args.default_english):
+        parser.error("--cloud-events requires the default Chinese inline client")
     package = args.package.resolve()
     with tempfile.TemporaryDirectory(prefix="wetypex-input-check-") as directory:
         root = Path(directory)
@@ -696,7 +710,7 @@ def main():
             "[Groups/0/Items/1]\nName=wetypex\nLayout=\n\n[GroupOrder]\n0=Default\n"
         )
         settings = {
-            "standalone": True, "auto_update": False,
+            "standalone": not args.cloud_events, "auto_update": False,
             "default_language": "english" if args.default_english else "chinese",
             "preedit_cursor_at_beginning": not args.follow_cursor,
         }
@@ -718,6 +732,7 @@ def main():
                    FCITX_ADDON_DIRS=str(package/"lib/fcitx5"),
                    WETYPEX_PRIVATE_INPUT_TEST="1", WETYPEX_TEST_PACKAGE=str(package),
                    WETYPEX_TEST_FCITX=args.fcitx,
+                   WETYPEX_TEST_CLOUD_EVENTS="1" if args.cloud_events else "0",
                    WETYPEX_TEST_INLINE_PREEDIT="0" if args.no_inline_preedit else "1",
                    WETYPEX_TEST_PIN_PREEDIT="0" if args.follow_cursor else "1",
                    WETYPEX_TEST_TEXT_ICON="1" if args.text_icon else "0",
@@ -725,6 +740,9 @@ def main():
                    WETYPEX_TEST_SHARED_LANGUAGE="1" if args.shared_language else "0",
                    WETYPEX_TEST_CONTEXT_PREDICTION="1" if args.context_prediction else "0",
                    WETYPEX_TEST_KIMPANEL="1" if args.kimpanel else "0")
+        if args.cloud_events:
+            from cloud_events import install_test_backend
+            install_test_backend(root, env)
         subprocess.run(["dbus-run-session", "--", sys.executable, str(Path(__file__).resolve()),
                         "--worker"], env=env, timeout=60, check=True)
 

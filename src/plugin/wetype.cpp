@@ -218,7 +218,6 @@ struct DeferredKey {
 };
 struct State : InputContextProperty {
   uint64_t id, epoch = 1, seq = 0, applied = 0, revision = 0, inputSeq = 0;
-  uint64_t cloudPollUntil = 0, lastCloudPoll = 0;
   int candidatePage = 0, candidateCursor = 0;
   std::string preedit;
   size_t cursor = 0;
@@ -1245,7 +1244,6 @@ class WeType : public InputMethodEngineV2 {
         s->cursor = 0;
         clearDisplayState(s);
         s->vMode = false;
-        s->cloudPollUntil = 0;
         s->pendingPairKey = 0;
         s->pendingPairRight.clear();
         s->symbolAutoState = 0;
@@ -1359,13 +1357,10 @@ class WeType : public InputMethodEngineV2 {
             int index = 0, int64_t revision = -1, int64_t cursor = -1,
             const std::string &mapped = {}, int pairCursor = -1) {
     auto *s = state(ic);
-    // Candidate page/cursor state belongs to the current composition.
-    // Cloud-result polls refresh that same list and must preserve the user's
-    // position; every actual engine operation starts again from the first
-    // candidate, as on the native Windows/macOS clients.
-    if (std::string_view(op) != "poll")
-      s->candidatePage = s->candidateCursor = 0;
-    if (std::string_view(op) != "select" && std::string_view(op) != "poll") {
+    // Only an input operation resets the current candidate page. Cloud
+    // updates arrive independently of this request path.
+    s->candidatePage = s->candidateCursor = 0;
+    if (std::string_view(op) != "select") {
       s->selectionPending = false;
       s->deferredKeys.clear();
     }
@@ -1384,6 +1379,7 @@ class WeType : public InputMethodEngineV2 {
         std::string_view(op) == "reset_candidate")
       s->inputSeq = s->seq;
     wire::put(json.get(), "epoch", int64_t(s->epoch));
+    wire::put(json.get(), "cloud_events", networkEnabled_);
     wire::put(json.get(), "op", std::string(op));
     wire::put(json.get(), "key", key);
     wire::put(json.get(), "index", int64_t(index));
@@ -1455,7 +1451,8 @@ class WeType : public InputMethodEngineV2 {
     auto j = wire::parse(line);
     if (!j)
       return;
-    if (wire::str(j.get(), "event") == "ready") {
+    const auto event = wire::str(j.get(), "event");
+    if (event == "ready") {
       ready_ = true;
       failed_ = false;
       restartBackoff_ = 250000;
@@ -1481,8 +1478,25 @@ class WeType : public InputMethodEngineV2 {
     }
     auto *s = state(ic);
     auto seq = uint64_t(wire::number(j.get(), "seq"));
-    if (uint64_t(wire::number(j.get(), "epoch")) != s->epoch ||
-        seq <= s->applied || seq > s->seq)
+    if (uint64_t(wire::number(j.get(), "epoch")) != s->epoch)
+      return;
+    if (!event.empty()) {
+      // A cloud update belongs to an already acknowledged input. It must
+      // never acknowledge a pending key or deliver commits a second time.
+      auto revision = wire::number(j.get(), "revision", -1);
+      if (event != "cloud" || !networkEnabled_ || !s->active ||
+          !ic->hasFocus() || ic->capabilityFlags().test(CapabilityFlag::Password) ||
+          s->selectionPending || s->vMode || s->preedit.empty() ||
+          seq != s->seq || seq != s->applied || revision < 0 ||
+          uint64_t(revision) <= s->revision ||
+          wire::str(j.get(), "preedit") != s->preedit ||
+          !json_object_is_type(wire::get(j.get(), "candidates"), json_type_array))
+        return;
+      applyCandidates(ic, s, j.get());
+      ic->updateUserInterface(UserInterfaceComponent::InputPanel);
+      return;
+    }
+    if (seq <= s->applied || seq > s->seq)
       return;
     s->applied = seq;
     activity_ = now(CLOCK_MONOTONIC);
@@ -1535,7 +1549,23 @@ class WeType : public InputMethodEngineV2 {
             s->cursorStops.push_back(size_t(stop));
         }
       }
-    s->revision = wire::number(j.get(), "revision");
+    applyCandidates(ic, s, j.get());
+    panel(ic, s);
+    auto deferred = std::move(s->deferredKeys);
+    s->deferredKeys.clear();
+    auto ref = ic->watch();
+    for (const auto &key : deferred) {
+      auto *target = ref.get();
+      if (!target || !target->hasFocus() ||
+          !target->propertyFor(&factory_)->active)
+        break;
+      KeyEvent event(target, key.key, key.release, key.time);
+      if (!target->keyEvent(event))
+        target->forwardKey(key.key, key.release, key.time);
+    }
+  }
+  void applyCandidates(InputContext *ic, State *s, json_object *message) {
+    s->revision = wire::number(message, "revision");
     auto list = std::make_unique<CommonCandidateList>();
     list->setPageSize(pageSize_);
     list->setCursorPositionAfterPaging(CursorPositionAfterPaging::ResetToFirst);
@@ -1547,7 +1577,7 @@ class WeType : public InputMethodEngineV2 {
     list->setLabels(labels);
     list->setLayoutHint(vertical_ ? CandidateLayoutHint::Vertical
                                   : CandidateLayoutHint::Horizontal);
-    auto *candidates = wire::get(j.get(), "candidates");
+    auto *candidates = wire::get(message, "candidates");
     if ((!s->preedit.empty() || s->vMode) && candidates &&
         json_object_is_type(candidates, json_type_array))
       for (size_t i = 0; i < json_object_array_length(candidates); i++) {
@@ -1569,19 +1599,6 @@ class WeType : public InputMethodEngineV2 {
       ic->inputPanel().setCandidateList(std::move(list));
     } else
       ic->inputPanel().setCandidateList(nullptr);
-    panel(ic, s);
-    auto deferred = std::move(s->deferredKeys);
-    s->deferredKeys.clear();
-    auto ref = ic->watch();
-    for (const auto &key : deferred) {
-      auto *target = ref.get();
-      if (!target || !target->hasFocus() ||
-          !target->propertyFor(&factory_)->active)
-        break;
-      KeyEvent event(target, key.key, key.release, key.time);
-      if (!target->keyEvent(event))
-        target->forwardKey(key.key, key.release, key.time);
-    }
   }
 
   void resetComposition(InputContext *ic) {
@@ -1600,7 +1617,6 @@ class WeType : public InputMethodEngineV2 {
     s->pendingPairRight.clear();
     s->symbolAutoState = 0;
     s->vMode = false;
-    s->cloudPollUntil = 0;
     ic->inputPanel().reset();
     s->publishedPreedit = Text();
     if (child_ > 0)
@@ -1645,13 +1661,6 @@ public:
             if (auto *ic = ref.get()) {
               auto *s = ic->propertyFor(&factory_);
               pending |= s->active && s->seq > s->applied;
-              if (networkEnabled_ && ready_ && s->active && ic->hasFocus() &&
-                  !s->preedit.empty() && s->seq == s->applied &&
-                  time < s->cloudPollUntil &&
-                  time >= s->lastCloudPoll + 100000) {
-                s->lastCloudPoll = time;
-                send(ic, "poll");
-              }
             }
           if (child_ > 0 && (!ready_ || pending) &&
               time >= activity_ + (ready_ ? 30000000 : 180000000))
@@ -2344,8 +2353,6 @@ public:
       s->preedit.insert(s->cursor, text);
       ++s->cursor;
       clearDisplayState(s);
-      if ((lower || upper) && networkEnabled_)
-        s->cloudPollUntil = now(CLOCK_MONOTONIC) + 1500000;
       send(ic, "key", text);
       // Keep the published composition until receive() applies the core's
       // display text. A local spelling followed by a second backend repaint

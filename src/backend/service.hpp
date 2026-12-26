@@ -1,6 +1,7 @@
 // Native engine IPC. All engine operations are serialized on the service
 // thread.
 #include "control.hpp"
+#include <optional>
 static void configure_group_sync(uint64_t groupId, uint64_t functions,
                                  uint64_t phraseVersion,
                                  uint64_t dictionaryVersion) {
@@ -56,6 +57,10 @@ struct ServiceCandidate {
 };
 struct ServiceSession {
   uint64_t engine = 0, revision = 0;
+  const ServiceTransport *cloudTransport = nullptr;
+  std::optional<uint32_t> candidateVersion;
+  bool cloudPending = false;
+  int64_t epoch = 0, seq = 0;
   uint32_t keyboard = 0;
   std::string preedit, selected;
   size_t cursor = 0;
@@ -83,6 +88,19 @@ static void publish_service_candidates(ServiceSession &s) {
     s.published.back().candidates = s.candidates;
   while (s.published.size() > 4)
     s.published.pop_front();
+}
+// Both normal replies and asynchronous updates must carry the exact revision
+// whose IDs were saved for selection. The caller holds the session lock.
+static void write_service_candidates(ServiceSession &s, json_object *message) {
+  publish_service_candidates(s);
+  wire::put(message, "revision", int64_t(s.revision));
+  wire::put(message, "preedit", s.selected + s.preedit);
+  auto *array = json_object_new_array();
+  for (auto &c : s.candidates)
+    json_object_array_add(
+        array, json_object_new_string_len(c.text.data(), c.text.size()));
+  json_object_object_add(message, "candidates", array);
+  s.cloudPending = false;
 }
 static void append_pending_scalar(std::string &output, unsigned char value) {
   if (value)
@@ -154,25 +172,31 @@ static void service_listener(uint64_t, int32_t *types, void **payloads,
     // An empty PendingInput list is represented by a null head pointer.
     if (!payloads[i] && types[i] != 5)
       continue;
-    if (types[i] == 0) {
-      // CCallbackHolder::ParseEvent: iterator +0, kind +8,
-      // cloud iterator +16, version +24 (macOS 2.2.3.657).
+    if (types[i] == 0 || types[i] == 6) {
+      // macOS 2.2.3.657: local and merged cloud events share an iterator
+      // at +0 and a uint32_t input version at +24. Only type 0 owns +16.
+      uint32_t version;
+      memcpy(&version, static_cast<const char *>(payloads[i]) + 24,
+             sizeof(version));
       auto it = *(void **)payloads[i];
-      auto cloud = *((void **)payloads[i] + 2);
-      read_service_candidates(it, s.candidates);
-      ++s.revision;
+      const bool local = types[i] == 0;
+      if (local)
+        s.candidateVersion = version;
+      // An old result must not acquire the seq of the next spelling. Always
+      // release its iterator, including when the composition was cancelled.
+      if (s.candidateVersion == version) {
+        read_service_candidates(it, s.candidates);
+        ++s.revision;
+        if (!local && s.cloudTransport && !s.cloudPending) {
+          s.cloudPending = true;
+          s.cloudTransport->wake();
+        }
+      }
+      auto cloud = local ? *((void **)payloads[i] + 2) : nullptr;
       if (it)
         ((void (*)(void *))syms.at("_wxime_delete_candidate_iterator"))(it);
       if (cloud && cloud != it)
         ((void (*)(void *))syms.at("_wxime_delete_candidate_iterator"))(cloud);
-    } else if (types[i] == 6) {
-      // _wxime_cloud_result_event: iterator +0, kind +8, version +24.
-      // The iterator is already the original engine's fully merged list.
-      auto it = *(void **)payloads[i];
-      read_service_candidates(it, s.candidates);
-      ++s.revision;
-      if (it)
-        ((void (*)(void *))syms.at("_wxime_delete_candidate_iterator"))(it);
     } else if (types[i] == 2) {
       const char *text = *(const char **)payloads[i];
       uint32_t n = *(uint32_t *)((char *)payloads[i] + 8);
@@ -332,14 +356,39 @@ static bool service_select(ServiceSession &s, unsigned rank,
   return true;
 }
 static void service_loop() {
+  const bool online = getenv("WETYPE_NETWORK_LIVE") != nullptr;
+  ServiceTransport transport(online);
   std::map<uint64_t, std::unique_ptr<ServiceSession>> sessions;
-  ServiceTransport transport;
+  // Drain the latest version from each live session. No pointers to closed
+  // sessions are queued, and stdout never blocks the callback under its lock.
+  auto publishCloud = [&] {
+    for (auto &[client, state] : sessions) {
+      auto &s = *state;
+      wire::Json event;
+      {
+        std::lock_guard<std::mutex> lock(s.mutex);
+        if (!s.cloudPending)
+          continue;
+        if (s.vMode || s.preedit.empty() || !s.pending) {
+          s.cloudPending = false;
+          continue;
+        }
+        event = wire::object();
+        wire::put(event.get(), "event", std::string("cloud"));
+        wire::put(event.get(), "session", int64_t(client));
+        wire::put(event.get(), "epoch", s.epoch);
+        wire::put(event.get(), "seq", s.seq);
+        write_service_candidates(s, event.get());
+      }
+      transport.reply(STDIN_FILENO, wire::dump(event.get()));
+    }
+  };
   puts("{\"event\":\"ready\",\"protocol\":1,\"backend\":\"original-wetype-"
        "native\"}");
   fflush(stdout);
   std::string line;
   int source = 0;
-  while (transport.next(line, source)) {
+  while (transport.next(line, source, publishCloud)) {
     if (line.size() > 65536)
       _exit(90);
     auto request = wire::parse(line);
@@ -424,8 +473,10 @@ static void service_loop() {
         auto state = std::make_unique<ServiceSession>();
         alignas(16) unsigned char config[2048]{};
         config[1] = 1;
-        if (getenv("WETYPE_NETWORK_LIVE"))
+        if (online)
           configure_cloud_session(config);
+        if (online && wire::number(request.get(), "cloud_events"))
+          state->cloudTransport = &transport;
         uint32_t keyboard =
             wire::number(request.get(), "keyboard", 0) == 5 ? 5 : 0;
         memcpy(config + 4, &keyboard, sizeof(keyboard));
@@ -498,10 +549,11 @@ static void service_loop() {
         if (s.candidates.empty())
           op = "raw";
       }
-      if (op != "poll" && op != "open" && op != "select" && op != "forget" &&
-          op != "reset_candidate") {
+      if (op != "poll" && op != "open") {
         std::lock_guard<std::mutex> lock(s.mutex);
-        s.published.clear();
+        s.candidateVersion.reset();
+        if (op != "select" && op != "forget" && op != "reset_candidate")
+          s.published.clear();
       }
       std::string cursorCommit;
       int64_t cursorCommitPosition = -1;
@@ -680,9 +732,9 @@ static void service_loop() {
           s.published.clear();
           ++s.revision;
         }
-        publish_service_candidates(s);
-        wire::put(response.get(), "revision", int64_t(s.revision));
-        wire::put(response.get(), "preedit", s.selected + s.preedit);
+        s.epoch = epoch;
+        s.seq = seq;
+        write_service_candidates(s, response.get());
         wire::put(response.get(), "cursor",
                   int64_t(s.selected.size() + s.cursor));
         wire::put(response.get(), "editable_begin", int64_t(s.selected.size()));
@@ -695,11 +747,6 @@ static void service_loop() {
           json_object_object_add(response.get(), "cursor_stops", stops);
         }
         auto *array = json_object_new_array();
-        for (auto &c : s.candidates)
-          json_object_array_add(
-              array, json_object_new_string_len(c.text.data(), c.text.size()));
-        json_object_object_add(response.get(), "candidates", array);
-        array = json_object_new_array();
         for (auto &c : s.commits)
           json_object_array_add(array,
                                 json_object_new_string_len(c.data(), c.size()));
