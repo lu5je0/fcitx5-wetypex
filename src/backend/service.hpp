@@ -64,6 +64,7 @@ struct ServiceSession {
   std::vector<size_t> cursorStops;
   unsigned pending = 0;
   bool vMode = false;
+  bool hasContext = false;
   std::mutex mutex;
   std::vector<ServiceCandidate> candidates;
   struct PublishedCandidates {
@@ -107,6 +108,13 @@ static void configure_cloud_session(unsigned char *config) {
   config[0x41] = 1;                 // cloud.enable_cloud_search_by_input
   *(uint32_t *)(config + 0x50) = 3; // cloud.process_input.return_cnt
   *(uint32_t *)(config + 0x54) = 1; // cloud.process_input.predict_next_n
+}
+static void set_service_context(ServiceSession &s, const std::string &before) {
+  using Surround = void (*)(uint64_t, const char *, uint32_t, const char *,
+                            uint32_t, const char *, uint32_t, int);
+  ((Surround)syms.at("_wxime_set_text_around_cursor"))(
+      s.engine, before.data(), before.size(), "", 0, "", 0, 0);
+  s.hasContext = !before.empty();
 }
 static void read_service_candidates(void *iterator,
                                     std::vector<ServiceCandidate> &output) {
@@ -503,11 +511,7 @@ static void service_loop() {
           wire::put(response.get(), "error",
                     std::string("invalid prediction context"));
         else {
-          using Surround =
-              void (*)(uint64_t, const char *, uint32_t, const char *, uint32_t,
-                       const char *, uint32_t, int);
-          ((Surround)syms.at("_wxime_set_text_around_cursor"))(
-              s.engine, before.data(), before.size(), "", 0, "", 0, 0);
+          set_service_context(s, before);
           ((void (*)(uint64_t))syms.at("_wxime_get_most_likely_sequel"))(
               s.engine);
         }
@@ -535,6 +539,17 @@ static void service_loop() {
         if (s.preedit.size() >= 128 || s.selected.size() >= 384)
           wire::put(response.get(), "error", std::string("composition limit"));
         else {
+          // The native context survives reset. Replace or clear it before
+          // the first key, without requesting post-commit suggestions.
+          if (!s.keyboard && !s.vMode && s.preedit.empty() &&
+              s.selected.empty()) {
+            auto before = wire::str(request.get(), "before");
+            if (before.size() > 32 * 4 ||
+                before.find('\0') != std::string::npos)
+              before.clear();
+            if (!before.empty() || s.hasContext)
+              set_service_context(s, before);
+          }
           s.cursor = std::min(s.cursor, s.preedit.size());
           s.preedit.insert(s.cursor, key);
           s.cursor += key.size();

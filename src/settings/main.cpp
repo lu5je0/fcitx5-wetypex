@@ -817,6 +817,9 @@ int main(int argc, char **argv) {
       {row("智能拼写", "精准匹配候选词，大幅提升打字效率",
            toggle(wetype::settingBool(settings.value("smart_input"), true),
                   true, "smart_input")),
+       row("上下文预测", "用光标前最多 32 个字符调整拼音候选。联网时可能向腾讯发送前文",
+           toggle(wetype::settingBool(settings.value("context_prediction"), true),
+                  true, "context_prediction")),
        row("表情和颜文字推荐", {}, emojiSetup, 50)}));
   auto *languageSetup = new QPushButton("设置..."),
        *fuzzySetup = new QPushButton("设置...");

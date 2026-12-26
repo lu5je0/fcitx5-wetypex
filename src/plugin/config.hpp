@@ -45,6 +45,8 @@ FCITX_CONFIGURATION(
     Option<bool> wubiWildcardComment{this, "WubiWildcardComment",
                                      "通配符编码提示", false};
     Option<bool> smartInput{this, "SmartInput", "智能拼写", true};
+    Option<bool> contextPrediction{this, "ContextPrediction",
+                                   "上下文预测（联网时可能发送前文）", true};
     Option<bool> emojiRecommend{this, "EmojiRecommend", "表情和颜文字推荐",
                                 true};
     Option<bool> wechatEmoji{this, "WechatEmoji", "微信表情文字推荐", false};

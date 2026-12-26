@@ -10,6 +10,24 @@ import tempfile
 from backend_forget_smoke import Backend
 
 
+def check_context(backend):
+    for scheme, spelling in ((0, "shi"), (5, "ui"), (3, "ui")):
+        backend.request("close")
+        backend.request("open", double_scheme=scheme)
+        for before, first in (("这件", "事"), ("", "是"), ("北京", "市"), (None, "是")):
+            backend.request("reset")
+            fields = {} if before is None else {"before": before}
+            backend.request("key", key=spelling[0], **fields)
+            # A later key must not overwrite the initial snapshot.
+            for char in spelling[1:]:
+                result = backend.request("key", key=char, before="北京")
+            assert result["candidates"][0] == first, (scheme, before, result)
+            assert not result["commits"], result
+    backend.request("close")
+    backend.request("open")
+    print("PASS: context ranking and clearing for pinyin, Ziranma and Xiaohe")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--package", type=Path, required=True)
@@ -20,6 +38,7 @@ def main():
         config.mkdir(parents=True)
         (config / "wetypex.json").write_text('{"standalone":true}')
         with Backend(args.package.resolve(), root) as backend:
+            check_context(backend)
             for spelling, target in (("yi", "羿"), ("yixuan", "翊")):
                 result = backend.type(spelling)
                 words = result["candidates"]

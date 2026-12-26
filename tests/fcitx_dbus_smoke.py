@@ -1,7 +1,7 @@
 """Functional input checks on a private bus and temporary HOME, never the desktop.
 
 Requires fcitx5, dbus-run-session, dbus-python and PyGObject. Run with
-python3 tests/fcitx_dbus_smoke.py --package ./result [--kimpanel].
+python3 tests/fcitx_dbus_smoke.py --package ./result [--kimpanel] [--no-context-prediction].
 """
 
 import argparse
@@ -34,6 +34,7 @@ def worker():
     text_icon = os.environ["WETYPEX_TEST_TEXT_ICON"] == "1"
     default_english = os.environ["WETYPEX_TEST_DEFAULT_ENGLISH"] == "1"
     shared_language = os.environ["WETYPEX_TEST_SHARED_LANGUAGE"] == "1"
+    context_prediction = os.environ["WETYPEX_TEST_CONTEXT_PREDICTION"] == "1"
     updates, preedits, commits, visible, properties = [], [], [], [], []
     client_preedits, panel_preedits, panel_cursors, spots = [], [], [], []
     client_preedit_formats = []
@@ -240,6 +241,47 @@ def worker():
             assert key(ord("x")), "forwarded key remained stuck without release"
             ic.Reset()
             pump()
+
+            # Compare the same spelling without committing or training the dictionary.
+            def check_shi(expected):
+                begin = len(updates)
+                for char in "shi":
+                    assert key(ord(char), settle=False)
+                    key(ord(char), release=True, settle=False)
+                displayed = preedits if inline_preedit else panel_preedits
+                wait_for(lambda: len(updates) > begin and updates[-1] and
+                         displayed[-1:] == ["shi"],
+                         "shi candidates never arrived")
+                assert updates[-1][0][1] == expected, (expected, updates[-1])
+                ic.Reset()
+                # Kimpanel may hide its preedit without sending empty text.
+                wait_for(lambda: not updates[-1] and
+                         (not visible[-1] if kimpanel else not displayed[-1]),
+                         "reset left the candidate panel visible")
+
+            surrounding = int(capability) | (1 << 6)
+            ic.SetCapability(dbus.UInt64(surrounding))
+            # Cursor and anchor count characters, not UTF-8 bytes. Ignore the suffix.
+            ic.SetSurroundingText("这件北京", 2, 2)
+            check_shi("事" if context_prediction else "是")
+            if context_prediction:
+                ic.SetSurroundingText("这件北京", 2, 4)
+                check_shi("是")  # selection
+                ic.SetCapability(dbus.UInt64(surrounding | (1 << 36)))  # Sensitive
+                ic.SetSurroundingText("北京", 2, 2)
+                check_shi("是")
+                ic.SetCapability(dbus.UInt64(surrounding))
+                multiline = "🙂" * 40 + "\n这件"
+                ic.SetSurroundingText(multiline, len(multiline), len(multiline))
+                check_shi("事")
+                ic.SetSurroundingText("北京\n", 3, 3)
+                check_shi("是")
+                ic.SetSurroundingText("北京", 2, 2)
+                check_shi("市")
+            ic.SetCapability(capability)
+            if context_prediction:
+                check_shi("是")  # No surrounding text support, even if the cache is populated.
+            assert not commits, "context prediction committed text"
 
             spot_begin = len(spots)
             for char in "nihao":
@@ -594,7 +636,9 @@ def worker():
                 wait_for(lambda: len(commits) == count + 1, "late candidate did not commit")
                 assert commits[-1] == target + ("xuan" if spelling == "yixuan" else ""), commits
             print("PASS:", "Kimpanel (including 中/英 status and click)" if kimpanel else "client UI",
-                  "— Ctrl+b passthrough, six spaced labels, paging, Chinese commit,",
+                  "— context prediction enabled," if context_prediction else
+                  "— context prediction disabled,",
+                  "Ctrl+b passthrough, six spaced labels, paging, Chinese commit,",
                   "preedit anchor, raw cursor editing, single preedit update per edit,",
                   "Unicode emoji, Ctrl+Delete blocking, Ctrl+Backspace reset, Shift raw commit,",
                   "shared language, reactivation," if shared_language else
@@ -624,6 +668,8 @@ def main():
     parser.add_argument("--text-icon", action="store_true")
     parser.add_argument("--default-english", action="store_true")
     parser.add_argument("--shared-language", action="store_true")
+    parser.add_argument("--no-context-prediction", dest="context_prediction",
+                        action="store_false")
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.worker:
@@ -637,6 +683,11 @@ def main():
         root = Path(directory)
         config = root / "config/fcitx5"
         config.mkdir(parents=True)
+        # NixOS wrappers prepend the system addon to XDG_DATA_DIRS. Give
+        # the package under test the same priority as a user override.
+        addon = root / "data/fcitx5/addon/wetypex.conf"
+        addon.parent.mkdir(parents=True)
+        addon.symlink_to(package / "share/fcitx5/addon/wetypex.conf")
         # Let WeTypeX handle Shift itself, as in the real desktop setup.
         (config / "config").write_text("[Hotkey]\nAltTriggerKeys=\n")
         (config / "profile").write_text(
@@ -651,6 +702,8 @@ def main():
         }
         if args.shared_language:
             settings["remember_language_per_app"] = False
+        if not args.context_prediction:
+            settings["context_prediction"] = False
         (config / "wetypex.json").write_text(json.dumps(settings))
         if args.text_icon:
             (config / "conf").mkdir()
@@ -670,6 +723,7 @@ def main():
                    WETYPEX_TEST_TEXT_ICON="1" if args.text_icon else "0",
                    WETYPEX_TEST_DEFAULT_ENGLISH="1" if args.default_english else "0",
                    WETYPEX_TEST_SHARED_LANGUAGE="1" if args.shared_language else "0",
+                   WETYPEX_TEST_CONTEXT_PREDICTION="1" if args.context_prediction else "0",
                    WETYPEX_TEST_KIMPANEL="1" if args.kimpanel else "0")
         subprocess.run(["dbus-run-session", "--", sys.executable, str(Path(__file__).resolve()),
                         "--worker"], env=env, timeout=60, check=True)

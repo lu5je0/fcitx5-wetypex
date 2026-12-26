@@ -36,6 +36,7 @@ Pull Request 应描述最终行为、适用环境、实际执行过的检查以�
 
 ```bash
 python3 tests/fcitx_dbus_smoke.py --package ./result
+python3 tests/fcitx_dbus_smoke.py --package ./result --no-context-prediction
 python3 tests/fcitx_dbus_smoke.py --package ./result --kimpanel
 python3 tests/fcitx_dbus_smoke.py --package ./result --kimpanel --text-icon
 python3 tests/fcitx_dbus_smoke.py --package ./result --follow-cursor

@@ -399,6 +399,29 @@ class WeType : public InputMethodEngineV2 {
       return 0;
     }
   }
+  static std::string predictionContext(InputContext *ic) {
+    const auto flags = ic->capabilityFlags();
+    if (!ic->hasFocus() || !flags.test(CapabilityFlag::SurroundingText) ||
+        flags.testAny(CapabilityFlag::PasswordOrSensitive))
+      return {};
+    const auto &surrounding = ic->surroundingText();
+    if (!surrounding.isValid() || !surrounding.cursor() ||
+        surrounding.cursor() != surrounding.anchor())
+      return {};
+
+    // Fcitx counts Unicode characters. Only share the current line's suffix.
+    constexpr unsigned maxChars = 32;
+    const auto &text = surrounding.text();
+    const auto cursor = surrounding.cursor();
+    const auto count = std::min(cursor, maxChars);
+    const auto begin = utf8::nextNChar(text.begin(), cursor - count);
+    const auto end = utf8::nextNChar(begin, count);
+    std::string before(begin, end);
+    const auto newline = before.find_last_of("\r\n");
+    if (newline != std::string::npos)
+      before.erase(0, newline + 1);
+    return before;
+  }
   static bool nextSurroundingTextIs(InputContext *ic,
                                     const std::string &expected) {
     const auto &surrounding = ic->surroundingText();
@@ -541,6 +564,7 @@ class WeType : public InputMethodEngineV2 {
     input->smartInput.setValue(
         !wire::get(j.get(), "smart_input") ||
         json_object_get_boolean(wire::get(j.get(), "smart_input")));
+    input->contextPrediction.setValue(boolSetting("context_prediction", true));
     input->emojiRecommend.setValue(
         !wire::get(j.get(), "emoji_recommend") ||
         json_object_get_boolean(wire::get(j.get(), "emoji_recommend")));
@@ -712,6 +736,7 @@ class WeType : public InputMethodEngineV2 {
               bool(*input.wubiWildcardComment));
     wire::put(json.get(), "double_pinyin_scheme", int64_t(*input.doublePinyin));
     wire::put(json.get(), "smart_input", bool(*input.smartInput));
+    wire::put(json.get(), "context_prediction", bool(*input.contextPrediction));
     wire::put(json.get(), "emoji_recommend", bool(*input.emojiRecommend));
     wire::put(json.get(), "wechat_emoji", bool(*input.wechatEmoji));
     wire::put(json.get(), "normal_emoji", bool(*input.normalEmoji));
@@ -1366,10 +1391,14 @@ class WeType : public InputMethodEngineV2 {
     wire::put(json.get(), "cursor", cursor);
     wire::put(json.get(), "mapped", mapped);
     wire::put(json.get(), "pair_cursor", int64_t(pairCursor));
-    wire::put(json.get(), "before", op == std::string("predict") ? key : "");
     wire::put(json.get(), "chinese_punctuation", int64_t(chinesePunctuation_));
     wire::put(json.get(), "keyboard", int64_t(keyboard_));
     const auto &inputConfig = *config_.input;
+    // keyEvent has already inserted this key into the local preedit. Take
+    // one snapshot before the application starts displaying the composition.
+    if (std::string_view(op) == "key" && s->preedit == key && !s->vMode &&
+        !keyboard_ && *inputConfig.contextPrediction)
+      wire::put(json.get(), "before", predictionContext(ic));
     static const int doubleSchemes[] = {5, 1, 2, 3, 4, 6, 7};
     wire::put(
         json.get(), "double_scheme",
