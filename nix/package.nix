@@ -2,7 +2,9 @@
   lib,
   stdenv,
   fetchFromGitHub,
+  fetchurl,
   fetchzip,
+  runCommand,
   cmake,
   pkg-config,
   makeWrapper,
@@ -28,9 +30,34 @@
 
 let
   runtimeAsset = builtins.fromJSON (builtins.readFile ../runtime/asset.json);
-  runtimeSource = fetchzip {
-    inherit (runtimeAsset) url hash;
+  # The private Release cannot be downloaded by a Nix builder. Recreate
+  # the same tree from the official archive and check the original NAR hash.
+  upstreamArchive = fetchurl {
+    url = "https://download.weread.qq.com/app/wxkb/mac/2.2.3/WeType_2.2.3_657.zip";
+    hash = "sha256-jvSLsh/p17AXuKCfuUlrG4+WCtlg2yeHIibgjAnbJks=";
   };
+  runtimeTools = lib.fileset.toSource {
+    root = ../.;
+    fileset = lib.fileset.unions [
+      ../data/themes
+      ../runtime/NOTICE
+      ../scripts/setup_runtime.py
+      ../tools/package_runtime.py
+      ../tools/prepare_macos_runtime.py
+    ];
+  };
+  runtimeSource =
+    runCommand "wetypex-runtime-${runtimeAsset.version}"
+      {
+        outputHashMode = "recursive";
+        outputHash = runtimeAsset.hash;
+      }
+      ''
+        ${python3}/bin/python3 ${runtimeTools}/tools/package_runtime.py \
+          --archive ${upstreamArchive} --output runtime.tar.gz
+        mkdir -p "$out"
+        tar -xzf runtime.tar.gz --strip-components=1 -C "$out"
+      '';
   # json-c 0.18 mistakes non-ASCII bytes for control characters in strict
   # mode, dropping every response with Chinese candidates. Fixed in 0.19.
   jsonC =

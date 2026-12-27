@@ -19,8 +19,10 @@ sha256sum dist/runtime/*.tar.gz
 资源标签使用 `runtime-...`，不会触发 `v*` 软件包发布工作流；已固定的资产不要覆盖，内容变化时发布新的修订。
 
 默认 CMake 下载并校验同一个资源包，将其中的 share 安装到包内。
-Nix 预先通过 `fetchzip` 获取资源，用 `-DWETYPE_RUNTIME_SOURCE_DIR=/path/to/unpacked-asset`
-传入解包目录，避免 CMake 在沙箱中联网。仅构建适配器时可指定
+Nix 从官方安装包生成同一份资源并校验解包目录的哈希。升级官方版本时，同步更新
+`nix/package.nix` 的 `upstreamArchive` 地址和哈希。Nix 通过
+`-DWETYPE_RUNTIME_SOURCE_DIR=/path/to/unpacked-asset` 传入解包目录，避免 CMake 在沙箱中联网。
+仅构建适配器时可指定
 `-DWETYPE_BUNDLE_RUNTIME=OFF`，再由用户另行准备运行时。
 
 ## 全部发布格式

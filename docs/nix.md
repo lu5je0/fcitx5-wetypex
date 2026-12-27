@@ -15,9 +15,10 @@ nix build path:.
 
 `path:.` 也会包含尚未被 Git 跟踪的新文件；文件加入版本控制后可直接使用 `nix build`。
 构建自动检查中文/emoji 候选响应解析、插件安装位置，以及传输桥接的 WS/WSS 能力。
-官方输入核心、词典和界面资源存放在独立的 GitHub Release，源码不包含这些文件。
-Nix 使用 `fetchzip` 按 `runtime/asset.json` 固定的 URL 和哈希下载、解包并校验它们，
-再将只读资源目录传给 CMake；构建阶段不额外联网，安装后无需再次下载。
+Nix 按 `nix/package.nix` 固定的地址和 SHA-256 下载官方安装包，
+用 `tools/package_runtime.py` 在本地提取输入核心、词典和界面资源。
+解包目录必须匹配 `runtime/asset.json` 的 `hash` 才会传给 CMake。
+构建器无需 GitHub 凭据，安装后无需再次下载。
 账户和个人词库仍在用户目录中，未包含在包内。包中含原版专有组件，因此 Nix 元数据标为 unfree；本 flake 的直接包输出已允许构建这些组件。
 
 ## 使用 nix profile

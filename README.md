@@ -25,7 +25,7 @@
 >
 > 本项目并非由腾讯公司（Tencent）或其关联公司开发、维护或认可。本项目中提及的“微信输入法”及其相关商标、标识均为腾讯公司（Tencent）的注册商标或财产。本项目的存在不意味着与腾讯公司（Tencent）存在任何关联、合作关系，也不代表腾讯公司（Tencent）对本项目有任何形式的认可或背书。
 >
-> 官方输入核心、词典和界面资源单独存放在 [GitHub Release](https://github.com/lu5je0/fcitx5-wetypex/releases/tag/runtime-2.2.3.657-r1)，不进入源码仓库。构建时按 [runtime/asset.json](runtime/asset.json) 固定的地址和哈希下载，其权利与使用条款仍归原权利人，不适用本项目的 MIT 许可证。上游来源见 [runtime/NOTICE](runtime/NOTICE)。
+> 官方输入核心、词典和界面资源不进入源码仓库。[Nix 构建](docs/nix.md)从官方安装包提取资源，其他构建方式默认使用 [runtime/asset.json](runtime/asset.json) 指定的独立资源包。其权利与使用条款仍归原权利人，不适用本项目的 MIT 许可证。上游来源见 [runtime/NOTICE](runtime/NOTICE)。
 >
 > 您使用本项目资料的风险完全由您自行承担。开发者不保证本项目资料的功能不会中断或没有错误，不保证缺陷会被修正，也不保证本项目资料兼容所有系统环境。
 
